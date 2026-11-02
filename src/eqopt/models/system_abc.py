@@ -21,12 +21,16 @@ class ThermodynamicSystem(nn.Module, ABC):
 
     def get_competing_phases(self, elements: Collection[str]) -> Sequence[PhaseID]:
         """return possible phases from a set of elements"""
-        ele_set = set(elements)
         return [
             phase
             for phase in self.equilibrium_phase_ids
-            if set(phase.elements) <= ele_set
+            if self.supports_elements_for_phase(phase, elements)
         ]
+
+
+    def supports_elements_for_phase(self, phase_id: PhaseID, elements: Collection[str]) -> bool:
+        """Whether a phase can exist within the allowed chemical system."""
+        return set(phase_id.elements) <= set(elements)
 
 
     @abstractmethod

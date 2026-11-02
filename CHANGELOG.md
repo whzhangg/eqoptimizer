@@ -1,5 +1,38 @@
 # Change log
 
+## 2026-11-01
+
+- improved constrained Gibbs-energy EGD to reject uphill proposals using physical Gibbs energy,
+  restore accepted coordinates and gradients, and halve the rejected samples' step sizes.
+  Final proposals are also checked before pooling, preserving gradients to model parameters.
+
+- retained per-sample Gibbs step sizes during minimization and cached them alongside live
+  coordinates, replacing the composition-wide `gibbs_eta_factor`. Both Gibbs-energy and
+  grand-potential EGD now limit retained step sizes by the freshly calculated gradient-based
+  bound, allowing adaptive reductions without increasing previously reduced steps.
+
+- added `gibbs_energy_initial_steps_factor`, defaulting to 4, to increase the descent budget
+  on the first Gibbs-energy evaluation with a fresh runtime cache.
+
+- changed `loss_threshold` to apply only to the weighted stable and unstable data losses,
+  excluding regularization. The optimization objective and best-checkpoint selection still
+  include regularization; early-stopping messages now explicitly report data loss.
+
+## 2026-10-31
+
+- added `PhaseEquilibrium.active_elements`, inferred from nonzero compositions when all phase
+  compositions are known. If any composition is unknown, the full chemical system is retained.
+  Chemical-potential calculations now use this active system, supporting unary transitions
+  directly within binary or higher-component models.
+
+- restricted CEF grand-potential sampling and minimization to elements present in the
+  chemical-potential dictionary, while retaining vacancies. Excluded species remain exactly
+  zero in full-coordinate energy evaluations and cached samples. Both EGD and SciPy paths
+  support these chemical-system boundaries.
+
+- made competing-phase selection model-aware, including feasible restrictions of multicomponent
+  phases while excluding phases whose sublattices require absent elements.
+
 ## 2026-10-28
 
 - improved grand-potential EGD to reject uphill proposals jointly across sublattices for each

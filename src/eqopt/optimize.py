@@ -550,7 +550,7 @@ def optimize_thermodynamic_parameters(
     console.rule("OPTIMIZATION PARAMETERS")
     console.print(f"epochs = {config.epochs}")
     if config.loss_threshold is not None:
-        console.print(f"loss threshold = {config.loss_threshold}")
+        console.print(f"data loss threshold = {config.loss_threshold}")
     console.print(f"model lr = {config.lr}")
     console.print(
         "latent mu lr = "
@@ -737,6 +737,7 @@ def optimize_thermodynamic_parameters(
             stable_loss = state.history["stable_loss"][-1]
             unstable_loss = state.history["unstable_loss"][-1]
             regularization_loss = state.history["regularization_loss"][-1]
+            data_loss = config.stable_weight * stable_loss + config.unstable_weight * unstable_loss
             current_lrs = {}
             if model_optimizer is not None:
                 current_lrs["model"] = model_optimizer.param_groups[0]["lr"]
@@ -760,12 +761,12 @@ def optimize_thermodynamic_parameters(
 
             if (
                 config.loss_threshold is not None
-                and epoch_loss <= config.loss_threshold
+                and data_loss <= config.loss_threshold
             ):
                 console.print(
                     "\n"
                     f"stopping early at epoch {epoch}/{config.epochs}, "
-                    f"loss={epoch_loss:.2e} <= "
+                    f"data loss={data_loss:.2e} <= "
                     f"threshold={config.loss_threshold:.2e}"
                 )
                 should_stop = True

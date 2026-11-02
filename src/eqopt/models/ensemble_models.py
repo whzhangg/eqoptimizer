@@ -56,6 +56,10 @@ class EnsembleSystem(ThermodynamicSystem):
         return self.get_model_by_phase_id(phase_id).create_runtime_data()
 
 
+    def supports_elements_for_phase(self, phase_id: PhaseID, elements: Collection[str]) -> bool:
+        return self.get_model_by_phase_id(phase_id).supports_elements(elements)
+
+
     def _get_phase_key(self, phase_id: PhaseID) -> str:
         try:
             return self._phase_id_to_key[phase_id]

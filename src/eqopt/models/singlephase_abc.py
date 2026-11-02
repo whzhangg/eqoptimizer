@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Any, Sequence, Mapping
+from typing import Any, Collection, Sequence, Mapping
 
 from torch import Tensor, nn
 
@@ -21,6 +21,11 @@ class ThermodynamicModel(nn.Module, ABC):
     def prepare_for_loss(self) -> None:
         """Prepare model state before a fresh loss evaluation."""
         return None
+
+
+    def supports_elements(self, elements: Collection[str]) -> bool:
+        """Whether the model can be evaluated within the allowed chemical system."""
+        return set(self.elements) <= set(elements)
 
 
     def project_composition(

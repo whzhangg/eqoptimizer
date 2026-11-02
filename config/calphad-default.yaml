@@ -19,7 +19,7 @@ optimization:
   # loss
   stable_weight: 1.0                    # Weight of the stable-phase loss.
   unstable_weight: 1.0                  # Weight of the unstable-phase loss.
-  regularization_weight: 1.0e-10        # Weight of squared-parameter regularization.
+  regularization_weight: 1.0e-5         # Weight of squared-parameter regularization.
   regularize_difference: false          # Regularize parameter changes instead of values.
   loss_threshold: 1.0                   # Early-stopping total loss; null disables it.
   use_huber_for_stable_phases: true     # Use Huber loss for stable phases.
@@ -58,6 +58,7 @@ cef:
   gibbs_energy_n_samples_per_dof: 16  # Feasible hit-and-run samples per active DOF.
   gibbs_energy_n_cached_samples: 16    # Best feasible points retained as warm starts.
   gibbs_energy_steps: 6               # Number of constrained exponentiated-gradient steps.
+  gibbs_energy_initial_steps_factor: 4  # Multiply Gibbs steps on first call per runtime cache.
   gibbs_energy_delta: 0.3             # Target constrained update size.
   gibbs_energy_max_logit_step: 3.0    # Maximum site-fraction logit change per step.
   active_composition_tol: 1.0e-8      # Compositions below this value are inactive.

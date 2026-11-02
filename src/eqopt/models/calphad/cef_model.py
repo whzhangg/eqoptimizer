@@ -1,7 +1,7 @@
 import math
 import torch
 from pathlib import Path
-from typing import Sequence, Mapping
+from typing import Collection, Sequence, Mapping
 import numpy as np
 import dataclasses
 
@@ -30,16 +30,21 @@ class CEFCache:
     Gibbs and grand-potential evaluations use separate instances because Gibbs
     caches are composition-specific, while one grand-potential cache is shared
     by each unique phase within an equilibrium calculation.
-    Grand-potential live step sizes follow the same row order as live y and
-    retain reductions made when rejecting uphill joint-sublattice proposals.
+    Live step sizes follow the same row order as live y and retain reductions
+    made for feasibility or energy acceptance. Gibbs uses one step size per
+    sample; grand potential uses one per sample and sublattice.
+    Cached coordinates use the full model ordering, with excluded species zero.
+    The active layout is fixed by the chemical system of this evaluation context.
     """
 
     gibbs_base_y: torch.Tensor | None = None
     gibbs_live_y: torch.Tensor | None = None
-    gibbs_eta_factor: float = 1.0
+    gibbs_live_eta: torch.Tensor | None = None
     grand_potential_base_y: torch.Tensor | None = None
     grand_potential_live_y: torch.Tensor | None = None
     grand_potential_live_eta: torch.Tensor | None = None
+    grand_potential_active_y_mask: torch.Tensor | None = None   # mask for active components
+    grand_potential_active_ncomp: tuple[int, ...] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -64,6 +69,7 @@ class CEFConfig:
     gibbs_energy_n_samples_per_dof: int = 16     # feasible samples per DOF
     gibbs_energy_n_cached_samples: int = 4       # retained feasible minima
     gibbs_energy_steps: int = 6                 # constrained EGD steps for Gibbs energy
+    gibbs_energy_initial_steps_factor: int = 4  # multiply steps for a fresh cache
     gibbs_energy_delta: float = 0.3             # target constrained primal step size
     gibbs_energy_max_logit_step: float | None = 3.0  # cap primal logit change
     active_composition_tol: float = 1.0e-8      # below this, components are inactive
@@ -230,6 +236,15 @@ class CEF(ThermodynamicModel):
         return CEFCache()
 
 
+    def supports_elements(self, elements: Collection[str]) -> bool:
+        allowed = set(elements)
+        return bool(allowed.intersection(self.elements)) and all(
+            any(comp.upper() == "VA" or comp in allowed for comp in sublattice)
+            for sublattice in self.components_on_sublattices
+            # each sublattice is within allowed or VA
+        )
+
+
     def gibbs_energy_per_molar_atom(self, comp, temperature, runtime_data: CEFCache = None):
         temperature = scalar_temperature(temperature)
         target_x = normalize_and_order_composition(comp, self.elements)
@@ -272,8 +287,9 @@ class CEF(ThermodynamicModel):
         n_steps = self.config.grand_potential_steps
         if runtime_data is None or runtime_data.grand_potential_base_y is None:
             n_steps *= self.config.grand_potential_initial_steps_factor
+        _, active_ncomp = self._grand_potential_active_layout(mu.keys(), runtime_data)
         n_dirichlet_samples = max(
-            self._n_internal_dof()
+            sum(n - 1 for n in active_ncomp)
             * self.config.grand_potential_n_dirichlet_samples_per_dof,
             1,
         )
@@ -583,6 +599,26 @@ class CEF(ThermodynamicModel):
 
     # EGD solver ############################
 
+    def _grand_potential_active_layout(
+        self,
+        elements: Collection[str],
+        cache: CEFCache | None = None,
+    ) -> tuple[torch.Tensor, tuple[int, ...]]:
+        """return mask and counts either by computing it or getting it from cached"""
+        if cache is not None and cache.grand_potential_active_y_mask is not None:
+            return cache.grand_potential_active_y_mask, cache.grand_potential_active_ncomp
+        if not self.supports_elements(elements):
+            raise ValueError(
+                f"Phase {self.phase_name} cannot exist in chemical system {sorted(elements)}."
+            )
+        present = self.multi_for_each_y.new_tensor([float(e in elements) for e in self.elements])
+        mask, counts = self._active_internal_dof_mask(present, active_tol=0.0)
+        if cache is not None:
+            cache.grand_potential_active_y_mask = mask
+            cache.grand_potential_active_ncomp = counts
+        return mask, counts
+
+
     def _grand_potential_by_EGD(self,
         mu: Mapping[str, float],
         temperature: float,
@@ -610,7 +646,11 @@ class CEF(ThermodynamicModel):
         next iteration's evaluation, and retried with halved step sizes.
         """
         temperature = scalar_temperature(temperature)
-        mu = get_tensor_mu(mu, self.elements)
+        active_mask, active_ncomp = self._grand_potential_active_layout(mu.keys(), cache)
+        # Missing chemical potentials are padded only after their species have
+        # been excluded from the search. They are not additional free variables.
+        mu = get_tensor_mu({element: mu.get(element, 0.0) for element in self.elements},
+                           self.elements)
 
         if cache is not None and cache.grand_potential_base_y is not None:
             base_y = cache.grand_potential_base_y
@@ -619,14 +659,14 @@ class CEF(ThermodynamicModel):
             if grid_q is not None:
                 base_parts.append(
                     multi_simplex_samples_grid(
-                        self.ncomp_for_each_sublattice,
+                        active_ncomp,
                         grid_q,
                     )
                 )
             if n_dirichlet_samples > 0:
                 base_parts.append(
                     multi_simplex_samples_dirichlet(
-                        self.ncomp_for_each_sublattice,
+                        active_ncomp,
                         n_dirichlet_samples,
                     )
                 )
@@ -634,16 +674,19 @@ class CEF(ThermodynamicModel):
                 device=self.multi_for_each_y.device,
                 dtype=self.multi_for_each_y.dtype,
             )
+            base_y = self._expand_active_internal_dof(base_y, active_mask)
             if cache is not None:
                 cache.grand_potential_base_y = base_y.detach()
 
-        sampled_parts = [base_y]
+        sampled_parts = [base_y[..., active_mask]]
         gibbs_y = None
         if cache is not None:
             if cache.grand_potential_live_y is not None:
-                sampled_parts.append(cache.grand_potential_live_y)
+                sampled_parts.append(cache.grand_potential_live_y[..., active_mask])
             if cache.gibbs_live_y is not None:
-                gibbs_y = cache.gibbs_live_y.detach()
+                gibbs_y = self._normalize_sublattices_from_counts(
+                    cache.gibbs_live_y.detach()[..., active_mask], active_ncomp,
+                )
                 sampled_parts.append(gibbs_y)
         sampled_y = torch.cat(sampled_parts, dim=0)
         # One step size per sample and sublattice, aligned with cached live y.
@@ -663,14 +706,16 @@ class CEF(ThermodynamicModel):
 
         if int(n_steps) <= 0:
             values = self._grand_potential_from_internal_dof(
-                sampled_y,
+                self._expand_active_internal_dof(sampled_y, active_mask),
                 mu,
                 temperature,
             )
             if cache is not None and int(n_cached_samples) > 0:
                 k = min(int(n_cached_samples), sampled_y.shape[0])
                 indices = torch.topk(values.detach(), k=k, largest=False).indices
-                cache.grand_potential_live_y = sampled_y.detach()[indices]
+                cache.grand_potential_live_y = self._expand_active_internal_dof(
+                    sampled_y.detach()[indices], active_mask,
+                )
                 cache.grand_potential_live_eta = None
             if use_softmin:
                 return -tau * torch.logsumexp(-values / tau, dim=0)
@@ -683,10 +728,10 @@ class CEF(ThermodynamicModel):
         accepted_grad = None
 
         with torch.enable_grad():
-            for step in range(int(n_steps)):
+            for _ in range(int(n_steps)):
                 y = y.detach().requires_grad_(True)
                 values = self._grand_potential_from_internal_dof(
-                    y,
+                    self._expand_active_internal_dof(y, active_mask),
                     sampling_mu,
                     temperature,
                 )
@@ -709,7 +754,7 @@ class CEF(ThermodynamicModel):
 
                 updated_parts = []
                 column_start = 0
-                for sublattice, n_components in enumerate(self.ncomp_for_each_sublattice):
+                for sublattice, n_components in enumerate(active_ncomp):
                     column_stop = column_start + n_components
                     w = y[..., column_start:column_stop].detach()
                     g = grad_y[..., column_start:column_stop].detach()
@@ -722,11 +767,12 @@ class CEF(ThermodynamicModel):
                     g_bar = (w * g).sum(dim=-1, keepdim=True)
                     centered_g = g - g_bar
                     step_eta = eta[:, sublattice:sublattice + 1]
-                    if step == 0:
-                        scale = (w * centered_g.abs()).amax(dim=-1, keepdim=True)
-                        step_eta = torch.where(
-                            torch.isnan(step_eta), delta / scale.clamp_min(eps), step_eta,
-                        )
+                    scale = (w * centered_g.abs()).amax(dim=-1, keepdim=True)
+                    calculated_eta = delta / scale.clamp_min(eps)
+                    step_eta = torch.where(
+                        torch.isnan(step_eta), calculated_eta,
+                        torch.minimum(step_eta, calculated_eta),
+                    )
                     proposed = self._exp_gradient_update(w, centered_g, step_eta)
                     actual_step = (proposed - w).abs().amax(
                         dim=-1,
@@ -749,6 +795,7 @@ class CEF(ThermodynamicModel):
             # Retain the constrained Gibbs states themselves in case an EGD
             # update moves their descendants away from the known tangent point.
             pooled_y = torch.cat([pooled_y, gibbs_y], dim=0)
+        pooled_y = self._expand_active_internal_dof(pooled_y, active_mask)
         values = self._grand_potential_from_internal_dof(
             pooled_y,
             mu,
@@ -761,7 +808,7 @@ class CEF(ThermodynamicModel):
         rejected = ~torch.isfinite(final_values) | (final_values > accepted_values)
         if bool(torch.any(rejected)):
             indices = torch.nonzero(rejected, as_tuple=True)[0]
-            restored_y = accepted_y[indices]
+            restored_y = self._expand_active_internal_dof(accepted_y[indices], active_mask)
             restored_values = self._grand_potential_from_internal_dof(
                 restored_y, mu, temperature,
             )
@@ -800,6 +847,9 @@ class CEF(ThermodynamicModel):
         temperature = scalar_temperature(temperature)
         tau = self.config.softmin_tau
         use_softmin = self.config.use_softmin
+        n_steps = self.config.gibbs_energy_steps
+        if cache is None or cache.gibbs_base_y is None:
+            n_steps *= self.config.gibbs_energy_initial_steps_factor
         if sampled_y is None:
             if cache is not None and cache.gibbs_base_y is not None:
                 base_y = cache.gibbs_base_y
@@ -822,12 +872,16 @@ class CEF(ThermodynamicModel):
                 dtype=self.multi_for_each_y.dtype,
             )
 
-        eta_factor = 1.0 if cache is None else cache.gibbs_eta_factor
-        optimized_result = self._optimize_y_constrained_gibbs_EGD(
+        n_samples = 1 if sampled_initial.ndim == 1 else sampled_initial.shape[0]
+        initial_eta = sampled_initial.new_full((n_samples, 1), float('nan'))
+        if sampled_y is None and cache is not None and cache.gibbs_live_eta is not None:
+            initial_eta[base_y.shape[0]:] = cache.gibbs_live_eta
+        optimized_y, optimized_eta, values = self._optimize_y_constrained_gibbs_EGD(
             sampled_initial,
             composition,
             temperature,
-            n_steps=self.config.gibbs_energy_steps,
+            initial_eta=initial_eta,
+            n_steps=n_steps,
             delta=self.config.gibbs_energy_delta,
             max_logit_step=self.config.gibbs_energy_max_logit_step,
             n_newton_steps=self.config.newton_steps,
@@ -838,19 +892,7 @@ class CEF(ThermodynamicModel):
             max_primal_backtracking_steps=self.config.primal_backtracking_steps,
             composition_penalty_weight=self.config.composition_penalty_weight,
             active_composition_tol=self.config.active_composition_tol,
-            eta_factor=eta_factor,
-            return_eta_factor=cache is not None,
             eps=self.config.eps
-        )
-        if cache is None:
-            optimized_y = optimized_result
-        else:
-            optimized_y, cache.gibbs_eta_factor = optimized_result
-
-        values = self._energy_from_internal_dof(
-            optimized_y,
-            temperature,
-            normalize_by_amount=True
         )
         if (
             sampled_y is None
@@ -863,6 +905,7 @@ class CEF(ThermodynamicModel):
             )
             indices = torch.topk(values.detach(), k=k, largest=False).indices
             cache.gibbs_live_y = optimized_y.detach()[indices]
+            cache.gibbs_live_eta = optimized_eta.detach()[indices]
 
         if use_softmin:
             if tau is None:
@@ -885,6 +928,7 @@ class CEF(ThermodynamicModel):
         composition: Mapping[str, float],
         temperature: float,
         *,
+        initial_eta: torch.Tensor | None = None,
         n_steps: int = 6,
         delta: float = 0.3,
         max_logit_step: float | None = 3.0,
@@ -896,17 +940,17 @@ class CEF(ThermodynamicModel):
         max_primal_backtracking_steps: int = 6,
         composition_penalty_weight: float | None = None,
         active_composition_tol: float = 1.0e-8,
-        eta_factor: float = 1.0,
-        return_eta_factor: bool = False,
         eps: float = 1.0e-8
-    ) -> torch.Tensor | tuple[torch.Tensor, float]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Optimize feasible site fractions at fixed composition using EGD.
 
         Sublattice normalization is enforced by softmax-like normalization on
         each sublattice, while the supplied composition constraints are enforced
         by solving the dual variables with batched Newton iterations. A mild
         composition penalty can also be included in the search gradient to pull
-        numerically drifting iterates back toward the target composition.
+        numerically drifting iterates back toward the target composition. Feasible
+        uphill proposals are rejected using physical Gibbs energy. Return accepted
+        full coordinates, per-sample step sizes, and final physical energies.
         """
         temperature = scalar_temperature(temperature)
         y = torch.as_tensor(
@@ -930,13 +974,16 @@ class CEF(ThermodynamicModel):
         )
         target_x = target_x.clamp_min(1.0e-12)
         target_x = target_x / target_x.sum().clamp_min(1.0e-12)
-        eta_factor = float(max(0.0, min(1.0, eta_factor)))
+        eta = y.new_full((y.shape[0], 1), float('nan'))
+        if initial_eta is not None:
+            eta = torch.as_tensor(initial_eta, device=y.device, dtype=y.dtype)
+            eta = eta.detach().reshape(y.shape[0], 1).clone()
         active_y_mask, active_ncomp = self._active_internal_dof_mask(
             target_x,
             active_tol=active_composition_tol,
         )
         active_y = y[..., active_y_mask]
-        active_y = self._normalize_sublattices_from_counts(active_y, active_ncomp)
+        active_y = self._normalize_sublattices_from_counts(active_y, active_ncomp).detach()
 
         active_elements = tuple(
             element
@@ -946,11 +993,10 @@ class CEF(ThermodynamicModel):
         n_constraints = max(len(active_elements) - 1, 0)
         if int(n_steps) <= 0:
             full_y = self._expand_active_internal_dof(active_y, active_y_mask)
+            values = self._energy_from_internal_dof(full_y, temperature, normalize_by_amount=True)
             if squeeze_output:
-                full_y = full_y.squeeze(0)
-            if return_eta_factor:
-                return full_y, eta_factor
-            return full_y
+                return full_y.squeeze(0), eta.squeeze(0), values.squeeze(0)
+            return full_y, eta, values
         if composition_penalty_weight is None:
             composition_penalty = 100.0 * torch.abs(R * temperature).clamp_min(1.0)
         else:
@@ -1015,19 +1061,24 @@ class CEF(ThermodynamicModel):
 
         optimized_y = active_y.detach()
         dual_mu = None
-        max_observed_backtrack = 0
+        accepted_y = None
+        accepted_values = None
+        accepted_grad = None
+        accepted_mu = None
         with torch.enable_grad():
             for _ in range(int(n_steps)):
+                # compute y, gradient
                 optimized_y = optimized_y.detach().requires_grad_(True)
                 full_optimized_y = self._expand_active_internal_dof(
                     optimized_y,
                     active_y_mask,
                 )
-                values = self._energy_from_internal_dof(
+                physical_values = self._energy_from_internal_dof(
                     full_optimized_y,
                     temperature,
                     normalize_by_amount=True
                 )
+                values = physical_values
                 if n_constraints:
                     composition_residual = (
                         self._composition_from_internal_dof(full_optimized_y)
@@ -1043,6 +1094,24 @@ class CEF(ThermodynamicModel):
                     posinf=0.0,
                     neginf=0.0,
                 )
+
+                # accept y, gradient, half eta
+                if accepted_y is not None:
+                    accept = (torch.isfinite(physical_values.detach())
+                              & (physical_values.detach() <= accepted_values))
+                    optimized_y = torch.where(accept[:, None], optimized_y.detach(), accepted_y)
+                    grad_y = torch.where(accept[:, None], grad_y.detach(), accepted_grad)
+                    physical_values = torch.where(accept, physical_values.detach(), accepted_values)
+                    if dual_mu is not None:
+                        previous_mu = (torch.zeros_like(dual_mu) if accepted_mu is None
+                                       else accepted_mu)
+                        dual_mu = torch.where(accept[:, None], dual_mu, previous_mu)
+                    eta = torch.where(accept[:, None], eta, 0.5 * eta)
+
+                accepted_y = optimized_y.detach()
+                accepted_values = physical_values.detach()
+                accepted_grad = grad_y.detach()
+                accepted_mu = None if dual_mu is None else dual_mu.detach()
 
                 scale = torch.zeros(
                     (optimized_y.shape[0], 1),
@@ -1061,11 +1130,9 @@ class CEF(ThermodynamicModel):
                     )
                     column_start = column_stop
 
-                eta = delta / scale.clamp_min(eps)
-                eta = eta * torch.as_tensor(
-                    eta_factor,
-                    device=eta.device,
-                    dtype=eta.dtype,
+                calculated_eta = delta / scale.clamp_min(eps)
+                eta = torch.where(
+                    torch.isnan(eta), calculated_eta, torch.minimum(eta, calculated_eta),
                 )
                 if max_logit_step is not None:
                     max_abs_logit_step = (eta * grad_y.detach()).abs().amax(
@@ -1084,6 +1151,7 @@ class CEF(ThermodynamicModel):
                 previous_mu = None if dual_mu is None else dual_mu.detach()
                 updated_y = previous_y
                 updated_mu = previous_mu
+                updated_eta = eta
                 accepted = torch.zeros(
                     (previous_y.shape[0], 1),
                     device=previous_y.device,
@@ -1109,6 +1177,7 @@ class CEF(ThermodynamicModel):
                     )
                     newly_accepted = (~accepted) & (residual_norm <= constraint_tol)
                     updated_y = torch.where(newly_accepted, candidate_y, updated_y)
+                    updated_eta = torch.where(newly_accepted, eta_try, updated_eta)
                     if candidate_mu is not None:
                         if updated_mu is None:
                             updated_mu = torch.zeros_like(candidate_mu)
@@ -1121,33 +1190,32 @@ class CEF(ThermodynamicModel):
                     if bool(torch.all(accepted)):
                         break
 
-                max_observed_backtrack = max(
-                    max_observed_backtrack,
-                    int(backtrack_index),
-                )
-                if backtrack_index == 6:
+                if not bool(torch.all(accepted)):
                     print(f'[warning] Outer backtracking is happening upto maximal step: {self.phase_name}, {composition}')
 
-                if bool(torch.any(accepted)):
-                    optimized_y = updated_y.detach()
-                    dual_mu = updated_mu
-                else:
-                    optimized_y = previous_y
-                    dual_mu = previous_mu
+                optimized_y = updated_y.detach()
+                dual_mu = updated_mu
+                # Retain each sample's actual feasible step, or halve its last
+                # failed trial so the next iteration does not repeat that step.
+                eta = torch.where(accepted, updated_eta, 0.5 * eta_try)
 
+        # final rejection before giving out results
         optimized_y = self._expand_active_internal_dof(optimized_y, active_y_mask)
+        values = self._energy_from_internal_dof(optimized_y, temperature, normalize_by_amount=True)
+        final_values = values.detach()
+        rejected = ~torch.isfinite(final_values) | (final_values > accepted_values)
+        if bool(torch.any(rejected)):
+            indices = torch.nonzero(rejected, as_tuple=True)[0]
+            restored_y = self._expand_active_internal_dof(accepted_y[indices], active_y_mask)
+            restored_values = self._energy_from_internal_dof(
+                restored_y, temperature, normalize_by_amount=True,
+            )
+            optimized_y = optimized_y.index_copy(0, indices, restored_y)
+            values = values.index_copy(0, indices, restored_values)
+            eta = torch.where(rejected[:, None], 0.5 * eta, eta)
         if squeeze_output:
-            optimized_y = optimized_y.squeeze(0)
-        if return_eta_factor:
-            if max_observed_backtrack > 0:
-                eta_factor = max(
-                    1.0e-3,
-                    eta_factor * (0.5 ** max_observed_backtrack),
-                )
-            else:
-                eta_factor = min(1.0, eta_factor * 1.02)
-            return optimized_y, eta_factor
-        return optimized_y
+            return optimized_y.squeeze(0), eta.squeeze(0), values.squeeze(0)
+        return optimized_y, eta, values
 
 
     def _active_internal_dof_mask(
@@ -1219,6 +1287,8 @@ class CEF(ThermodynamicModel):
         active_y: torch.Tensor,
         active_y_mask: torch.Tensor,
     ) -> torch.Tensor:
+        if active_y.shape[-1] == len(self.y_names):
+            return active_y
         full_y = torch.zeros(
             (*active_y.shape[:-1], len(self.y_names)),
             device=active_y.device,
@@ -1466,11 +1536,15 @@ class CEF(ThermodynamicModel):
         from scipy.optimize import minimize
 
         temperature = scalar_temperature(temperature)
-        mu = get_tensor_mu(mu, self.elements)
-        reduced_dim = sum(n - 1 for n in self.ncomp_for_each_sublattice)
+        active_mask, active_ncomp = self._grand_potential_active_layout(mu.keys())
+        mu = get_tensor_mu({element: mu.get(element, 0.0) for element in self.elements},
+                           self.elements)
+        reduced_dim = sum(n - 1 for n in active_ncomp)
 
         if reduced_dim == 0:
-            y = self._fixed_internal_dof(torch.Size())
+            y = self._expand_active_internal_dof(
+                self.multi_for_each_y.new_ones(sum(active_ncomp)), active_mask,
+            )
             return self._grand_potential_from_internal_dof(y, mu, temperature)
 
         def tensor_from_numpy(
@@ -1491,7 +1565,9 @@ class CEF(ThermodynamicModel):
         def objective(logits_np: np.ndarray) -> tuple[float, np.ndarray]:
             with torch.enable_grad():
                 logits = tensor_from_numpy(logits_np, requires_grad=True)
-                y = self._internal_dof_from_reduced_logits(logits)
+                y = self._expand_active_internal_dof(
+                    self._internal_dof_from_reduced_logits(logits, active_ncomp), active_mask,
+                )
                 value = self._grand_potential_from_internal_dof(
                     y,
                     mu.detach(),
@@ -1504,16 +1580,16 @@ class CEF(ThermodynamicModel):
             )
 
         sampled_y = multi_simplex_samples_dirichlet(
-            self.ncomp_for_each_sublattice,
+            active_ncomp,
             max(
-                self._n_internal_dof()
+                reduced_dim
                 * self.config.grand_potential_n_dirichlet_samples_per_dof,
                 1,
             ),
         )
         with torch.no_grad():
             sampled_values = self._grand_potential_from_internal_dof(
-                sampled_y,
+                self._expand_active_internal_dof(sampled_y, active_mask),
                 mu.detach(),
                 temperature,
             )
@@ -1524,7 +1600,7 @@ class CEF(ThermodynamicModel):
                 largest=False,
             ).indices
             starts = self._reduced_logits_from_internal_dof(
-                sampled_y[start_indices]
+                sampled_y[start_indices], active_ncomp,
             )
             starts = torch.cat([
                 torch.zeros(
@@ -1561,7 +1637,9 @@ class CEF(ThermodynamicModel):
             )
 
         logits = tensor_from_numpy(best_result.x, requires_grad=False)
-        y = self._internal_dof_from_reduced_logits(logits)
+        y = self._expand_active_internal_dof(
+            self._internal_dof_from_reduced_logits(logits, active_ncomp), active_mask,
+        )
         return self._grand_potential_from_internal_dof(y, mu, temperature)
 
 
@@ -1705,6 +1783,7 @@ class CEF(ThermodynamicModel):
     def _internal_dof_from_reduced_logits(
         self,
         reduced_logits: torch.Tensor,
+        ncomp_for_each_sublattice: Sequence[int] | None = None,
     ) -> torch.Tensor:
         """Return site fractions from logits with one reference per sublattice."""
         reduced_logits = torch.as_tensor(
@@ -1714,7 +1793,9 @@ class CEF(ThermodynamicModel):
         )
         parts = []
         column_start = 0
-        for n_components in self.ncomp_for_each_sublattice:
+        counts = (self.ncomp_for_each_sublattice if ncomp_for_each_sublattice is None
+                  else ncomp_for_each_sublattice)
+        for n_components in counts:
             if n_components == 1:
                 parts.append(
                     torch.ones(
@@ -1741,12 +1822,18 @@ class CEF(ThermodynamicModel):
         return torch.cat(parts, dim=-1)
 
 
-    def _reduced_logits_from_internal_dof(self, y: torch.Tensor) -> torch.Tensor:
+    def _reduced_logits_from_internal_dof(
+        self,
+        y: torch.Tensor,
+        ncomp_for_each_sublattice: Sequence[int] | None = None,
+    ) -> torch.Tensor:
         """Return reduced logits whose reference component is last per sublattice."""
         y = torch.as_tensor(y, device=DEFAULT_DEVICE, dtype=DEFAULT_TYPE)
         parts = []
         column_start = 0
-        for n_components in self.ncomp_for_each_sublattice:
+        counts = (self.ncomp_for_each_sublattice if ncomp_for_each_sublattice is None
+                  else ncomp_for_each_sublattice)
+        for n_components in counts:
             column_stop = column_start + n_components
             if n_components > 1:
                 sublattice_y = y[..., column_start:column_stop].clamp_min(1.0e-12)
