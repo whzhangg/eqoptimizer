@@ -23,11 +23,8 @@ class OptimizationConfig:
     scale_energy_by_rt: bool = False
     composition_projection_tol: float = 1.0e-3
 
-    mu_convergence_tol: float = 50.0
-    mu_init_lr: float = 10000.0
     mu_init_max_iter: int = 1000
-    mu_init_cosine_decay: bool = True
-    mu_init_min_lr_factor: float = 0.1
+    mu_init_sampling_density: int = 500
     mu_strategy: str = "auto"
 
 

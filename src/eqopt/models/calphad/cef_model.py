@@ -19,7 +19,7 @@ from ..shared import (
     scalar_temperature,
 )
 from ..singlephase_abc import ThermodynamicModel
-from ..sampled_surface import GrandPotentialResult, SampledPhaseSurface
+from ..sampled_surface import SampledPhaseSurface
 from .cef_parser import get_cef_context_and_contributions_from_tdb_string
 from .cef_surface import CEFContribution
 from .cef_terms import CEFContext
@@ -281,11 +281,11 @@ class CEF(ThermodynamicModel):
         return self._gibbs_energy_by_constrained_EGD(comp, temperature, cache=runtime_data)
 
 
-    def evaluate_grand_potential(self,
+    def grand_potential_per_molar_atom(self,
         mu: Mapping[str, float | torch.Tensor],
         temperature: float,
         runtime_data: CEFCache = None,
-    ) -> GrandPotentialResult:
+    ) -> torch.Tensor:
         n_steps = self.config.grand_potential_steps
         if runtime_data is None or runtime_data.grand_potential_base_y is None:
             n_steps *= self.config.grand_potential_initial_steps_factor
@@ -707,7 +707,7 @@ class CEF(ThermodynamicModel):
         max_step_factor: int,
         n_cached_samples: int,
         eps: float
-    ) -> GrandPotentialResult:
+    ) -> torch.Tensor:
         """solve grand potential
 
         1) combine an interior grid with joint Dirichlet samples

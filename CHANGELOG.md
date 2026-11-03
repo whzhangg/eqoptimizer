@@ -1,5 +1,36 @@
 # Change log
 
+## 2026-11-03
+
+- replaced Adam-based latent chemical-potential initialization with L-BFGS using a
+  strong-Wolfe line search and gradient tolerance of `1e-5`. Known-composition Gibbs
+  energies and dense sampled phase surfaces are computed once and detached, so closure
+  evaluations reuse energies and compositions without repeated internal minimization.
+
+- added `SampledPhaseSurface` and model/system `sample_surface()` interfaces for fixed-pool
+  grand-potential evaluation. Grand potentials remain scalar tensors; the experimental
+  weighted-composition result and one-step chemical-potential correction were removed.
+  Main optimization retains joint model and latent-mu updates.
+
+- unified CEF grand-potential sampling for fixed surfaces and EGD. Sampling combines the
+  interior q-grid, equal shares of uniform and boundary-biased Dirichlet samples
+  (concentrations 1 and 0.3), the fully mixed point, and exact valid end-members.
+  Zero-real-atom states are excluded, and exact zero occupancies are preserved during EGD.
+
+- shared stable/unstable penalty calculation between mu initialization and main training.
+  Initialization now uses the configured loss weights and, consistently with training,
+  excludes observed stable phases from the unstable penalty. Removed the duplicated
+  fixed-Gibbs loss function.
+
+- simplified thermodynamic-system interfaces: `get_gibbs_energy()` and
+  `get_grand_potential()` are direct abstract implementation points, removing redundant
+  per-phase forwarding methods.
+
+- added `mu_init_sampling_density`, defaulting to 500 samples per active internal degree
+  of freedom. Removed obsolete initialization learning-rate, cosine-decay, and
+  parameter-change tolerance options; updated the reference and example configurations.
+  Initialization reports iterations, evaluations, sampled loss, gradient norm, and mu.
+
 ## 2026-11-01
 
 - improved constrained Gibbs-energy EGD to reject uphill proposals using physical Gibbs energy,

@@ -258,105 +258,83 @@ class PhaseEquilibriumOptState(torch.nn.Module):
         return torch.linalg.solve(self.augmented_x_matrix, rhs)
 
 
+    @torch.enable_grad()
     def initial_mu_by_minimization(self,
         system: ThermodynamicSystem,
         *,
-        lr: float = 2000.0,
         max_iter: int = 1000,
-        cosine_decay: bool = True,
-        min_lr_factor: float = 0.1,
-        convergence_tol: float = 50.0,
+        sampling_density: int = 500,
+        stable_weight: float = 1.0,
+        unstable_weight: float = 1.0,
         relu_margin: float = 0.0,
         unstable_huber_beta: float | None = 1.0,
         use_huber_for_stable_phases: bool = False,
         scale_energy_by_rt: bool = True,
         console = None,
     ):
-        if self.mu is None:
-            return
-        if self.mu.numel() == 0:
+        """Initialize latent mu with L-BFGS on detached, fixed sampled surfaces."""
+        if self.mu is None or self.mu.numel() == 0:
             return
 
         with torch.no_grad():
             g_vector = self._stable_gibbs_vector(system).detach()
             mu_guess = torch.linalg.pinv(self.x_matrix) @ g_vector
             self.mu.copy_(self.gauge_x_matrix @ mu_guess)
+            surfaces = {
+                phase: system.sample_surface(
+                    phase, self.equilibrium.temperature, self.elements,
+                    sampling_density=sampling_density,
+                ).detached()
+                for phase in system.get_competing_phases(self.elements)
+            }
 
         if console is not None:
             console.rule("INITIAL CHEMICAL POTENTIAL")
+            console.print(str(self.equilibrium))
 
-        model_parameters = list(system.parameters())
-        previous_requires_grad = [
-            parameter.requires_grad
-            for parameter in model_parameters
-        ]
-        for parameter in model_parameters:
-            parameter.requires_grad_(False)
+        tolerance_grad = 1.0e-5
+        optimizer = torch.optim.LBFGS(
+            [self.mu], lr=1.0, max_iter=max_iter, history_size=10,
+            tolerance_grad=tolerance_grad, tolerance_change=1.0e-9,
+            line_search_fn="strong_wolfe",
+        )
+        evaluations = 0
 
-        try:
-            optimizer = torch.optim.Adam([self.mu], lr=lr)
-            scheduler = None
-            if cosine_decay:
-                total_steps = max(1, int(max_iter))
+        def closure():
+            nonlocal evaluations
+            optimizer.zero_grad(set_to_none=True)
+            mu_dict = self.mu_dict_from_gibbs(g_vector)
+            phi_by_id = {
+                phase: surface.evaluate_grand_potential(mu_dict)
+                for phase, surface in surfaces.items()
+            }
+            record = _loss_parts_from_phi(
+                self, mu_dict, phi_by_id, relu_margin=relu_margin,
+                unstable_huber_beta=unstable_huber_beta,
+                use_huber_for_stable_phases=use_huber_for_stable_phases,
+                scale_energy_by_rt=scale_energy_by_rt,
+            )
+            loss = stable_weight * record.stable_loss + unstable_weight * record.unstable_loss
+            loss.backward()
+            evaluations += 1
+            return loss
 
-                def lr_factor(step: int) -> float:
-                    progress = min(max(step, 0), total_steps) / total_steps
-                    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-                    return min_lr_factor + (1.0 - min_lr_factor) * cosine
-
-                scheduler = torch.optim.lr_scheduler.LambdaLR(
-                    optimizer,
-                    lr_lambda=lr_factor,
-                )
-
-            converged = False
-            max_delta = float("inf")
-            steps = 0
-            for steps in range(1, max_iter + 1):
-                previous_mu = self.mu.detach().clone()
-                optimizer.zero_grad(set_to_none=True)
-                loss_parts = phase_equilibrium_loss_parts_with_stable_gibbs(
-                    self,
-                    system,
-                    g_vector,
-                    relu_margin=relu_margin,
-                    unstable_huber_beta=unstable_huber_beta,
-                    use_huber_for_stable_phases=use_huber_for_stable_phases,
-                    scale_energy_by_rt=scale_energy_by_rt,
-                )
-                loss = (
-                    loss_parts.stable_loss
-                    + loss_parts.unstable_loss
-                )
-                loss.backward()
-                optimizer.step()
-                if scheduler is not None:
-                    scheduler.step()
-                max_delta = float((self.mu.detach() - previous_mu).abs().max().cpu())
-                if max_delta <= convergence_tol:
-                    converged = True
-                    break
-
-            if console is not None:
-                console.print(
-                    f"{self.strategy} mu: "
-                    f"steps={steps}, "
-                    f"converged to {convergence_tol:g} J/mol: {converged}, "
-                    f"max delta={max_delta:10.2e} J/mol"
-                )
-                current_mu = self.solve_mu_augmented_from_gibbs(g_vector)
-                mu_text = ", ".join(
-                    f"mu_{element}={_format_scalar_for_print(current_mu[index])}"
-                    for index, element in enumerate(self.elements)
-                )
-                console.print(f"     chemical potential: {mu_text}")
-        finally:
-            for parameter, requires_grad in zip(
-                model_parameters,
-                previous_requires_grad,
-                strict=True,
-            ):
-                parameter.requires_grad_(requires_grad)
+        optimizer.step(closure)
+        final_loss = float(closure().detach())
+        gradient_norm = float(self.mu.grad.detach().abs().max())
+        if console is not None:
+            iterations = optimizer.state[self.mu].get("n_iter", 0)
+            console.print(
+                f"{self.strategy} mu: L-BFGS iterations={iterations}, evaluations={evaluations}, "
+                f"sampled loss={final_loss:.3e}, max gradient={gradient_norm:.3e}, "
+                f"gradient converged={gradient_norm <= tolerance_grad}"
+            )
+            current_mu = self.solve_mu_augmented_from_gibbs(g_vector)
+            mu_text = ", ".join(
+                f"mu_{element}={_format_scalar_for_print(current_mu[index])}"
+                for index, element in enumerate(self.elements)
+            )
+            console.print(f"     chemical potential: {mu_text}")
 
 
     def current_mu_dict(
@@ -438,17 +416,6 @@ def phase_equilibrium_loss_parts(
     use_huber_for_stable_phases: bool = False,
     scale_energy_by_rt: bool = True,
 ) -> EquilibriumLossRecord:
-    temperature = torch.as_tensor(
-        state.equilibrium.temperature,
-        device=DEFAULT_DEVICE,
-        dtype=DEFAULT_TYPE,
-    )
-    if scale_energy_by_rt:
-        rt = R * temperature
-        energy_scale = float(rt.detach().cpu())
-    else:
-        rt = 1.0
-        energy_scale = 1.0
     mu_dict = state.current_mu_dict(system)
 
     phases_to_evaluate = tuple(system.get_competing_phases(state.elements))
@@ -457,107 +424,45 @@ def phase_equilibrium_loss_parts(
         phase: system.get_grand_potential(
             phase,
             mu_dict,
-            temperature,
+            state.equilibrium.temperature,
             cache,
         )
         for phase, cache in zip(phases_to_evaluate, runtime_data, strict=True)
     }
-
-    phi_observed = [
-        phi_by_id[phase]
-        for phase in state.equilibrium.phases
-    ]
-    #phi_all = list(phi_by_id.values())
-    phi_all = [
-        phi_by_id[phase] for phase in phi_by_id.keys() if phase not in state.equilibrium.phases
-    ] # all unstable phases
-
-    stable_total = torch.zeros((), device=DEFAULT_DEVICE, dtype=DEFAULT_TYPE)
-    if phi_observed:
-        stable_residual = torch.stack(phi_observed) / rt
-        if use_huber_for_stable_phases and unstable_huber_beta is not None:
-            stable_total = F.smooth_l1_loss(
-                stable_residual,
-                torch.zeros_like(stable_residual),
-                beta=unstable_huber_beta / energy_scale,
-                reduction="sum",
-            )
-        else:
-            stable_total = stable_residual.square().sum()
-
-    unstable_total = torch.zeros((), device=DEFAULT_DEVICE, dtype=DEFAULT_TYPE)
-    if phi_all:
-        unstable_violation = F.relu(
-            (relu_margin - torch.stack(phi_all)) / rt
-        )
-        if unstable_huber_beta is None:
-            unstable_penalty = unstable_violation.sum()
-        else:
-            unstable_penalty = F.smooth_l1_loss(
-                unstable_violation,
-                torch.zeros_like(unstable_violation),
-                beta=unstable_huber_beta / energy_scale,
-                reduction="sum",
-            )
-        unstable_total = unstable_penalty
-
-    return EquilibriumLossRecord(
-        equilibrium=state.equilibrium,
-        mu_strategy=state.strategy,
-        mu=mu_dict,
-        phi=phi_by_id,
-        stable_phase_ids=state.stable_phase_ids,
-        stable_loss=stable_total,
-        unstable_loss=unstable_total,
+    return _loss_parts_from_phi(
+        state, mu_dict, phi_by_id, relu_margin=relu_margin,
+        unstable_huber_beta=unstable_huber_beta,
+        use_huber_for_stable_phases=use_huber_for_stable_phases,
+        scale_energy_by_rt=scale_energy_by_rt,
     )
 
 
-def phase_equilibrium_loss_parts_with_stable_gibbs(
+def _loss_parts_from_phi(
     state: PhaseEquilibriumOptState,
-    system: ThermodynamicSystem,
-    stable_gibbs_vector: torch.Tensor,
+    mu_dict: Mapping[str, torch.Tensor],
+    phi_by_id: Mapping[PhaseID, torch.Tensor],
     *,
     relu_margin: float = 0.0,
     unstable_huber_beta: float | None = 1.0,
     use_huber_for_stable_phases: bool = False,
     scale_energy_by_rt: bool = True,
 ) -> EquilibriumLossRecord:
-    """Loss parts reusing precomputed stable Gibbs energies.
-
-    This is useful while optimizing only latent chemical potentials with
-    thermodynamic model parameters frozen. Grand potentials are still evaluated
-    each call because they depend on the current chemical potential.
-    """
-    temperature = torch.as_tensor(
-        state.equilibrium.temperature,
-        device=DEFAULT_DEVICE,
-        dtype=DEFAULT_TYPE,
-    )
+    """Apply the same phase-equilibrium penalties to model or sampled-surface values."""
     if scale_energy_by_rt:
-        rt = R * temperature
+        rt = R * torch.as_tensor(state.equilibrium.temperature,
+                                 device=DEFAULT_DEVICE, dtype=DEFAULT_TYPE)
         energy_scale = float(rt.detach().cpu())
     else:
         rt = 1.0
         energy_scale = 1.0
-    mu_dict = state.mu_dict_from_gibbs(stable_gibbs_vector)
-
-    phases_to_evaluate = tuple(system.get_competing_phases(state.elements))
-    runtime_data = state.get_grand_potential_runtime_data(system, phases_to_evaluate)
-    phi_by_id = {
-        phase: system.get_grand_potential(
-            phase,
-            mu_dict,
-            temperature,
-            cache,
-        )
-        for phase, cache in zip(phases_to_evaluate, runtime_data, strict=True)
-    }
 
     phi_observed = [
         phi_by_id[phase]
         for phase in state.equilibrium.phases
     ]
-    phi_all = list(phi_by_id.values())
+    phi_all = [
+        phi_by_id[phase] for phase in phi_by_id if phase not in state.stable_phase_ids
+    ]
 
     stable_total = torch.zeros((), device=DEFAULT_DEVICE, dtype=DEFAULT_TYPE)
     if phi_observed:

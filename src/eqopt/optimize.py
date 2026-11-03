@@ -511,11 +511,10 @@ def optimize_thermodynamic_parameters(
         for eq_state in equilibrium_states:
             eq_state.initial_mu_by_minimization(
                 system,
-                lr=config.mu_init_lr,
                 max_iter=config.mu_init_max_iter,
-                cosine_decay=config.mu_init_cosine_decay,
-                min_lr_factor=config.mu_init_min_lr_factor,
-                convergence_tol=config.mu_convergence_tol,
+                sampling_density=config.mu_init_sampling_density,
+                stable_weight=config.stable_weight,
+                unstable_weight=config.unstable_weight,
                 relu_margin=config.relu_margin,
                 unstable_huber_beta=config.unstable_huber_beta,
                 use_huber_for_stable_phases=config.use_huber_for_stable_phases,

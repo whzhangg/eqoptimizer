@@ -9,7 +9,7 @@ from ..dtype import DEFAULT_DEVICE
 from ..phase import PhaseID
 from .system_abc import ThermodynamicSystem
 from .singlephase_abc import ThermodynamicModel
-from .sampled_surface import GrandPotentialResult, SampledPhaseSurface
+from .sampled_surface import SampledPhaseSurface
 
 
 class EnsembleSystem(ThermodynamicSystem):
@@ -90,26 +90,14 @@ class EnsembleSystem(ThermodynamicSystem):
         return model.gibbs_energy_per_molar_atom(comp, temperature, runtime_data)
 
 
-    def grand_potential_per_molar_atom_for_phase(self,
+    def get_grand_potential(self,
         phase_id: PhaseID,
-        mu: Mapping[str, float],
+        mu: Mapping[str, float | Tensor],
         temperature: float,
         runtime_data: Any = None,
     ) -> Tensor:
         model = self.key_to_model[self._get_phase_key(phase_id)]
         return model.grand_potential_per_molar_atom(mu, temperature, runtime_data)
-
-
-    def evaluate_grand_potential(
-        self,
-        phase_id: PhaseID,
-        mu: Mapping[str, float | Tensor],
-        temperature: float,
-        runtime_data: Any = None,
-    ) -> GrandPotentialResult:
-        return self.get_model_by_phase_id(phase_id).evaluate_grand_potential(
-            mu, temperature, runtime_data,
-        )
 
 
     def sample_surface(

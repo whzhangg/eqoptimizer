@@ -1,5 +1,5 @@
 from .singlephase_abc import ThermodynamicModel
-from .sampled_surface import GrandPotentialResult, SampledPhaseSurface
+from .sampled_surface import SampledPhaseSurface
 from .system_abc import ThermodynamicSystem
 from .ensemble_models import EnsembleSystem
 from .calphad.cef_model import (
@@ -39,7 +39,6 @@ from .calphad.order_disorder import SplitCEF
 
 __all__ = [
     "ThermodynamicModel",
-    "GrandPotentialResult",
     "SampledPhaseSurface",
     "ThermodynamicSystem",
     "EnsembleSystem",

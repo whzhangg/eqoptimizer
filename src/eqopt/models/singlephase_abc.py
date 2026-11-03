@@ -3,7 +3,7 @@ from typing import Any, Collection, Sequence, Mapping
 
 from torch import Tensor, nn
 
-from .sampled_surface import GrandPotentialResult, SampledPhaseSurface
+from .sampled_surface import SampledPhaseSurface
 
 class ThermodynamicModel(nn.Module, ABC):
     """Base class for differentiable thermodynamic phase models."""
@@ -65,25 +65,14 @@ class ThermodynamicModel(nn.Module, ABC):
         return self.gibbs_energy_per_molar_atom(comp, temperature, runtime_data)
 
 
-    def grand_potential_per_molar_atom(
-        self,
-        mu: Mapping[str, float],
-        temperature: float,
-        runtime_data: Any = None,
-    ) -> Tensor:
-        """Return phase grand potential at chemical potential and temperature."""
-        return self.evaluate_grand_potential(mu, temperature, runtime_data).phi
-
-
     @abstractmethod
-    def evaluate_grand_potential(
+    def grand_potential_per_molar_atom(
         self,
         mu: Mapping[str, float | Tensor],
         temperature: float,
         runtime_data: Any = None,
-    ) -> GrandPotentialResult:
-        """Return grand potential and its selected or softmin-weighted composition."""
-        raise NotImplementedError
+    ) -> Tensor:
+        """Return phase grand potential at chemical potential and temperature."""
 
 
     def sample_surface(
