@@ -25,6 +25,15 @@ $$
 $$
 In practice, for each phase in a given phase equilibrium, we store a set of initial samples of $\mathbf{y}_0$ to avoid repeated generation of samples. At the end of local gradient descent, the best $N$ samples are cached is included in the calculation of potential at the next epoch. This ensures some degree of continuity of minimal between the epoches, and also help to better locate minimal in case limited gradient descent step in each epoch does not reach the true minimal. 
 
+## Mu initialization
+
+We consider a phase equilibrium between $N$ phases in a $N_c$ component systems and $N+1 \le N_c$ allowing considering of invariant points. Amoung the $N$ phases, $N_-$ phases have known composition. To initialize the chemical potential while the model is fixed, we would like to find the $\boldsymbol{\mu}'$ that gives the minimal:
+$$
+\mathcal{L}(\boldsymbol{\mu}') = \sum_{\alpha\in\text{stable}}\left|\min_{\mathbf{y}^{\alpha}}\left(G_m^{\alpha}(\mathbf{y}^{\alpha}, \mathbb{W}^{\alpha}) - \sum_A \mu_A' X_{A}^{\alpha}(\mathbf{y}^{\alpha})\right) \right|^p
+$$
+where the number of degree of freedom is $N_c - N_-$ since we can constrain $\boldsymbol{\mu}'$ to satisfy the Gibbs energy requirement. Furthermore, for phases with unknown composition, 
+
+
 ## Regularization weight
 
 Maximum a posteriori estimate of model parameter gives the form of loss function:

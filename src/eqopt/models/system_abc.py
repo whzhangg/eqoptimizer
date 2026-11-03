@@ -3,6 +3,7 @@ from typing import Any, Sequence, Mapping, Set, Collection
 from torch import Tensor, nn
 
 from ..phase import PhaseID
+from .sampled_surface import GrandPotentialResult, SampledPhaseSurface
 
 
 class ThermodynamicSystem(nn.Module, ABC):
@@ -72,21 +73,11 @@ class ThermodynamicSystem(nn.Module, ABC):
         temperature: float,
         runtime_data: Any = None,
     ) -> Tensor:
-        return self.gibbs_energy_per_molar_atom_for_phase(
+        return self.get_gibbs_energy(
             phase_id, comp, temperature, runtime_data)
 
 
     @abstractmethod
-    def gibbs_energy_per_molar_atom_for_phase(
-        self,
-        phase_id: PhaseID,
-        comp: Mapping[str, float],
-        temperature: float,
-        runtime_data: Any = None,
-    ) -> Tensor:
-        """Return molar Gibbs energy at imposed composition and temperature."""
-    
-
     def get_gibbs_energy(
         self,
         phase_id: PhaseID,
@@ -94,15 +85,9 @@ class ThermodynamicSystem(nn.Module, ABC):
         temperature: float,
         runtime_data: Any = None,
     ) -> Tensor:
-        return self.gibbs_energy_per_molar_atom_for_phase(
-            phase_id,
-            comp,
-            temperature,
-            runtime_data
-        )
+        """Return Gibbs energy in J/mol of real atoms, excluding vacancies from the amount."""
 
 
-    @abstractmethod
     def grand_potential_per_molar_atom_for_phase(
         self,
         phase_id: PhaseID,
@@ -111,6 +96,30 @@ class ThermodynamicSystem(nn.Module, ABC):
         runtime_data: Any = None,
     ) -> Tensor:
         """Return phase grand potential at chemical potential and temperature."""
+        return self.evaluate_grand_potential(phase_id, mu, temperature, runtime_data).phi
+
+
+    def evaluate_grand_potential(
+        self,
+        phase_id: PhaseID,
+        mu: Mapping[str, float | Tensor],
+        temperature: float,
+        runtime_data: Any = None,
+    ) -> GrandPotentialResult:
+        """Return a phase's grand potential and pooled atomic composition."""
+        raise NotImplementedError
+
+
+    def sample_surface(
+        self,
+        phase_id: PhaseID,
+        temperature: float,
+        elements: Collection[str],
+        *,
+        sampling_density: int,
+    ) -> SampledPhaseSurface:
+        """Return a phase's fixed sampled surface, restricted to allowed elements."""
+        raise NotImplementedError
 
 
     def get_grand_potential(

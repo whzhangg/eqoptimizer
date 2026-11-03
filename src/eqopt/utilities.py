@@ -46,6 +46,7 @@ def multi_simplex_samples_dirichlet(
     n_samples_total: int,
     *,
     eps: float = 1.0e-8,
+    concentration: float = 1.0,
 ) -> Tensor:
     """Return joint Dirichlet samples for multiple sublattice simplexes."""
     return torch.hstack(
@@ -53,7 +54,8 @@ def multi_simplex_samples_dirichlet(
             simplex_samples_dirichlet(
                 n_components=i,
                 n_samples_total=n_samples_total,
-                eps=eps
+                eps=eps,
+                concentration=concentration,
             ) for i in n_components
         ]
     )
@@ -65,6 +67,7 @@ def simplex_samples_dirichlet(
     n_samples_each_side: int | None = None,
     n_samples_total: int = None,
     eps: float = 1.0e-8,
+    concentration: float = 1.0,
 ) -> Tensor:
     """dirichlet samples on the composition simplex.
     
@@ -88,7 +91,8 @@ def simplex_samples_dirichlet(
         nsamples_total = int(
             n_samples_each_side**(n_components-1) / math.factorial(n_components-1)
         )
-    sampler = Dirichlet(torch.ones(n_components, dtype=DEFAULT_TYPE, device=DEFAULT_DEVICE))
+    sampler = Dirichlet(torch.full((n_components,), concentration,
+                                   dtype=DEFAULT_TYPE, device=DEFAULT_DEVICE))
     samples = sampler.sample((nsamples_total,)).to(device=DEFAULT_DEVICE, dtype=DEFAULT_TYPE)
 
     samples = samples.clamp_min(eps)

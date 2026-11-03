@@ -1,4 +1,5 @@
 import math
+import itertools
 import torch
 from pathlib import Path
 from typing import Collection, Sequence, Mapping
@@ -18,6 +19,7 @@ from ..shared import (
     scalar_temperature,
 )
 from ..singlephase_abc import ThermodynamicModel
+from ..sampled_surface import GrandPotentialResult, SampledPhaseSurface
 from .cef_parser import get_cef_context_and_contributions_from_tdb_string
 from .cef_surface import CEFContribution
 from .cef_terms import CEFContext
@@ -279,11 +281,11 @@ class CEF(ThermodynamicModel):
         return self._gibbs_energy_by_constrained_EGD(comp, temperature, cache=runtime_data)
 
 
-    def grand_potential_per_molar_atom(self,
-        mu: Mapping[str, float],
+    def evaluate_grand_potential(self,
+        mu: Mapping[str, float | torch.Tensor],
         temperature: float,
         runtime_data: CEFCache = None,
-    ):
+    ) -> GrandPotentialResult:
         n_steps = self.config.grand_potential_steps
         if runtime_data is None or runtime_data.grand_potential_base_y is None:
             n_steps *= self.config.grand_potential_initial_steps_factor
@@ -307,6 +309,77 @@ class CEF(ThermodynamicModel):
             n_cached_samples=self.config.grand_potential_n_cached_samples,
             eps=self.config.eps
         )
+
+
+    def sample_grand_potential_internal_dof(
+        self,
+        elements: Collection[str],
+        *,
+        n_dirichlet_samples: int,
+        grid_q: int | None,
+    ) -> torch.Tensor:
+        """Sample full coordinates for either fixed surfaces or grand-potential EGD.
+
+        Half the random budget uses uniform Dirichlet samples, the remainder
+        concentration 0.3. The interior q-grid, equal-occupancy point, and exact
+        end-members are additional samples. Zero-real-atom states are excluded.
+        """
+        active_mask, active_ncomp = self._grand_potential_active_layout(elements)
+        device = self.multi_for_each_y.device
+        dtype = self.multi_for_each_y.dtype
+
+        if all(n == 1 for n in active_ncomp):
+            active_y = torch.ones((1, len(active_ncomp)), device=device, dtype=dtype)
+        else:
+            parts = []
+            # uniform sample
+            if grid_q is not None:
+                parts.append(multi_simplex_samples_grid(active_ncomp, grid_q).to(device, dtype))
+
+            # add dirichlet samples
+            n_uniform = int(n_dirichlet_samples) // 2
+            for count, concentration in [(n_uniform, 1.0),
+                                         (int(n_dirichlet_samples) - n_uniform, 0.3)]:
+                if count > 0:
+                    parts.append(multi_simplex_samples_dirichlet(
+                        active_ncomp, count, eps=self.config.eps, concentration=concentration,
+                    ).to(device, dtype))
+
+            # add fully disordered case
+            parts.append(torch.cat([
+                torch.full((1, n), 1.0 / n, device=device, dtype=dtype) for n in active_ncomp
+            ], dim=-1))
+
+            # add end-members
+            selections = torch.tensor(list(itertools.product(
+                *(range(n) for n in active_ncomp),
+            )), device=device, dtype=torch.long)
+            parts.append(torch.cat([
+                torch.nn.functional.one_hot(selections[:, index], num_classes=n).to(dtype)
+                for index, n in enumerate(active_ncomp)
+            ], dim=-1))
+
+            active_y = torch.unique(torch.cat(parts, dim=0), dim=0)
+            
+        full_y = self._expand_active_internal_dof(active_y, active_mask)
+        real_atom_amount = self._get_amount_of_elements_from_y(full_y).sum(dim=-1)
+        return full_y[real_atom_amount > 1.0e-12].detach()
+
+
+    def sample_surface(
+        self,
+        temperature: float,
+        elements: Collection[str],
+        *,
+        sampling_density: int,
+    ) -> SampledPhaseSurface:
+        """Evaluate a fixed pool with random sample count equal to density * active DOF."""
+        _, active_ncomp = self._grand_potential_active_layout(elements)
+        n_samples = int(sampling_density) * sum(n - 1 for n in active_ncomp)
+        y = self.sample_grand_potential_internal_dof(
+            elements, n_dirichlet_samples=n_samples, grid_q=self.config.grand_potential_grid_q,
+        )
+        return self._surface_from_internal_dof(y, temperature)
 
 
     def sample_internal_dof_at_composition(
@@ -520,6 +593,15 @@ class CEF(ThermodynamicModel):
         return amounts / amounts.sum(dim=-1, keepdim=True).clamp_min(1.0e-12)
 
 
+    def _surface_from_internal_dof(
+        self, y: torch.Tensor, temperature: float,
+    ) -> SampledPhaseSurface:
+        return SampledPhaseSurface(
+            self._energy_from_internal_dof(y, temperature, normalize_by_amount=True),
+            self._composition_from_internal_dof(y), self.elements,
+        )
+
+
     def _get_amount_of_elements_from_y(self, sampled_y):
         """Return unnormalized real-element amounts from CEF site fractions.
 
@@ -590,13 +672,6 @@ class CEF(ThermodynamicModel):
         )
 
 
-    def _n_internal_dof(self) -> int:
-        return sum(
-            n_components - 1
-            for n_components in self.ncomp_for_each_sublattice
-        )
-
-
     # EGD solver ############################
 
     def _grand_potential_active_layout(
@@ -632,7 +707,7 @@ class CEF(ThermodynamicModel):
         max_step_factor: int,
         n_cached_samples: int,
         eps: float
-    ) -> torch.Tensor:
+    ) -> GrandPotentialResult:
         """solve grand potential
 
         1) combine an interior grid with joint Dirichlet samples
@@ -647,6 +722,7 @@ class CEF(ThermodynamicModel):
         """
         temperature = scalar_temperature(temperature)
         active_mask, active_ncomp = self._grand_potential_active_layout(mu.keys(), cache)
+        mu_dict = mu
         # Missing chemical potentials are padded only after their species have
         # been excluded from the search. They are not additional free variables.
         mu = get_tensor_mu({element: mu.get(element, 0.0) for element in self.elements},
@@ -655,26 +731,9 @@ class CEF(ThermodynamicModel):
         if cache is not None and cache.grand_potential_base_y is not None:
             base_y = cache.grand_potential_base_y
         else:
-            base_parts = []
-            if grid_q is not None:
-                base_parts.append(
-                    multi_simplex_samples_grid(
-                        active_ncomp,
-                        grid_q,
-                    )
-                )
-            if n_dirichlet_samples > 0:
-                base_parts.append(
-                    multi_simplex_samples_dirichlet(
-                        active_ncomp,
-                        n_dirichlet_samples,
-                    )
-                )
-            base_y = torch.cat(base_parts, dim=0).to(
-                device=self.multi_for_each_y.device,
-                dtype=self.multi_for_each_y.dtype,
+            base_y = self.sample_grand_potential_internal_dof(
+                mu_dict.keys(), n_dirichlet_samples=n_dirichlet_samples, grid_q=grid_q,
             )
-            base_y = self._expand_active_internal_dof(base_y, active_mask)
             if cache is not None:
                 cache.grand_potential_base_y = base_y.detach()
 
@@ -698,18 +757,11 @@ class CEF(ThermodynamicModel):
             stop = start + cache.grand_potential_live_y.shape[0]
             eta[start:stop] = cache.grand_potential_live_eta
 
-        if tau is None:
-            if sampled_y.shape[0] == 1:
-                tau = 1.0
-            else:
-                tau = 1.0 / math.log(sampled_y.shape[0]) # shape is int
-
         if int(n_steps) <= 0:
-            values = self._grand_potential_from_internal_dof(
-                self._expand_active_internal_dof(sampled_y, active_mask),
-                mu,
-                temperature,
+            surface = self._surface_from_internal_dof(
+                self._expand_active_internal_dof(sampled_y, active_mask), temperature,
             )
+            values = surface.grand_potentials(mu_dict)
             if cache is not None and int(n_cached_samples) > 0:
                 k = min(int(n_cached_samples), sampled_y.shape[0])
                 indices = torch.topk(values.detach(), k=k, largest=False).indices
@@ -717,9 +769,7 @@ class CEF(ThermodynamicModel):
                     sampled_y.detach()[indices], active_mask,
                 )
                 cache.grand_potential_live_eta = None
-            if use_softmin:
-                return -tau * torch.logsumexp(-values / tau, dim=0)
-            return torch.min(values)
+            return surface.evaluate_grand_potential(mu_dict, use_softmin=use_softmin, tau=tau)
 
         y = sampled_y.detach()
         sampling_mu = mu.detach()
@@ -796,11 +846,8 @@ class CEF(ThermodynamicModel):
             # update moves their descendants away from the known tangent point.
             pooled_y = torch.cat([pooled_y, gibbs_y], dim=0)
         pooled_y = self._expand_active_internal_dof(pooled_y, active_mask)
-        values = self._grand_potential_from_internal_dof(
-            pooled_y,
-            mu,
-            temperature,
-        )
+        surface = self._surface_from_internal_dof(pooled_y, temperature)
+        values = surface.grand_potentials(mu_dict)
         # Check the last proposal too; recompute rejected states with the outer
         # graph rather than returning their detached inner-solver energies.
         n_trajectories = y.shape[0]
@@ -809,11 +856,14 @@ class CEF(ThermodynamicModel):
         if bool(torch.any(rejected)):
             indices = torch.nonzero(rejected, as_tuple=True)[0]
             restored_y = self._expand_active_internal_dof(accepted_y[indices], active_mask)
-            restored_values = self._grand_potential_from_internal_dof(
-                restored_y, mu, temperature,
-            )
+            restored_surface = self._surface_from_internal_dof(restored_y, temperature)
             pooled_y = pooled_y.index_copy(0, indices, restored_y)
-            values = values.index_copy(0, indices, restored_values)
+            surface = SampledPhaseSurface(
+                surface.energies.index_copy(0, indices, restored_surface.energies),
+                surface.compositions.index_copy(0, indices, restored_surface.compositions),
+                self.elements,
+            )
+            values = surface.grand_potentials(mu_dict)
             eta = torch.where(rejected[:, None], 0.5 * eta, eta)
         if cache is not None and int(n_cached_samples) > 0:
             k = min(int(n_cached_samples), pooled_y.shape[0])
@@ -824,10 +874,7 @@ class CEF(ThermodynamicModel):
                 eta = torch.cat([eta, gibbs_eta], dim=0)
             cache.grand_potential_live_eta = eta.detach()[indices]
 
-        if use_softmin:
-            return -tau * torch.logsumexp(-values / tau, dim=0)
-        else:
-            return torch.min(values)
+        return surface.evaluate_grand_potential(mu_dict, use_softmin=use_softmin, tau=tau)
 
 
     def _gibbs_energy_by_constrained_EGD(self,
@@ -1307,23 +1354,8 @@ class CEF(ThermodynamicModel):
         exponent = -eta * centered_gradient
         exponent = exponent - exponent.amax(dim=-1, keepdim=True)
         updated = w * torch.exp(exponent)
-        updated = updated.clamp_min(1.0e-12)
+        updated = torch.where(w > 0, updated.clamp_min(1.0e-12), 0.0)
         return updated / updated.sum(dim=-1, keepdim=True).clamp_min(1.0e-12)
-
-
-    @staticmethod
-    def _normalize_sublattice_logits(
-        logits: torch.Tensor,
-        ncomp_for_each_sublattice: Sequence[int],
-    ) -> torch.Tensor:
-        """normalize for all sublattices"""
-        parts = []
-        column_start = 0
-        for n_components in ncomp_for_each_sublattice:
-            column_stop = column_start + n_components
-            parts.append(torch.softmax(logits[..., column_start:column_stop], dim=-1))
-            column_start = column_stop
-        return torch.cat(parts, dim=-1)
 
 
     @staticmethod
