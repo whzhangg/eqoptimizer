@@ -6,11 +6,11 @@ examples/**/*.pkl
 examples/**/*.png
 examples/**/checkpoint_optimized/
 
-examples/06-AuCu/results/checkpoint*
-examples/06-AuCu/results/*.py
-examples/06-AuCu/results/*.pt
-examples/06-AuCu/resources/*.py
-examples/06-AuCu/previous
+examples/07-AuCu/results/checkpoint*
+examples/07-AuCu/results/*.py
+examples/07-AuCu/results/*.pt
+examples/07-AuCu/resources/*.py
+examples/07-AuCu/previous
 examples/*/results
 
 examples/**/figures/
