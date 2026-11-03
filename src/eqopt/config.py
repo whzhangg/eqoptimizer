@@ -5,16 +5,16 @@ import torch
 class OptimizationConfig:
     batch_size: int | None = None
     epochs: int = 1000
-    lr: float = 1000.0
-    latent_mu_lr: float | None = None
+    lr: float = 0.1
+    latent_mu_lr: float | None = 100.0
     optimizer_cls: type[torch.optim.Optimizer] = torch.optim.Adam
-    loss_threshold: float | None = None
+    loss_threshold: float | None = 1.0
     cosine_decay: bool = True
     min_lr_factor: float = 0.2
 
     stable_weight: float = 1.0
     unstable_weight: float = 1.0
-    regularization_weight: float = 1.0e-10
+    regularization_weight: float = 1.0e-5
     regularize_difference: bool = False
 
     use_huber_for_stable_phases: bool = True

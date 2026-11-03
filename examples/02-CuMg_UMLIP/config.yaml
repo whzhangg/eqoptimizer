@@ -21,7 +21,7 @@ optimization:
   unstable_weight: 1.0                  # Weight of the unstable-phase loss.
   regularization_weight: 1.0e-5         # Weight of squared-parameter regularization.
   regularize_difference: false          # Regularize parameter changes instead of values.
-  loss_threshold: 0.6                   # Early-stopping total loss; null disables it.
+  loss_threshold: 1.0                   # Early-stopping total loss; null disables it.
   use_huber_for_stable_phases: true     # Use Huber loss for stable phases.
   relu_margin: 0.0                      # Required unstable-phase grand-potential margin in J/mol.
   unstable_huber_beta: 1.0              # Unstable-phase Huber transition in J/mol; null is linear.

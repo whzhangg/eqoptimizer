@@ -59,7 +59,7 @@ class CEFConfig:
     # grand-potential options
     grand_potential_grid_q: int | None = 2       # interior simplex-grid resolution
     grand_potential_n_dirichlet_samples_per_dof: int = 16  # random samples per DOF
-    grand_potential_n_cached_samples: int = 4    # retained live minima
+    grand_potential_n_cached_samples: int = 16   # retained live minima
     grand_potential_steps: int = 6              # EGD steps for grand potential
     grand_potential_initial_steps_factor: int = 4  # multiply steps for a fresh cache
     grand_potential_delta: float = 0.3          # target simplex step size
@@ -67,7 +67,7 @@ class CEFConfig:
 
     # fixed-composition Gibbs-energy options
     gibbs_energy_n_samples_per_dof: int = 16     # feasible samples per DOF
-    gibbs_energy_n_cached_samples: int = 4       # retained feasible minima
+    gibbs_energy_n_cached_samples: int = 16      # retained feasible minima
     gibbs_energy_steps: int = 6                 # constrained EGD steps for Gibbs energy
     gibbs_energy_initial_steps_factor: int = 4  # multiply steps for a fresh cache
     gibbs_energy_delta: float = 0.3             # target constrained primal step size
