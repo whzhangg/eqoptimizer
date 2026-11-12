@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>eqopt · Optimization history</title>
+<style>
+:root { color-scheme: light; font-family: system-ui, sans-serif; color: #24272b; background: #fff; }
+* { box-sizing: border-box; letter-spacing: 0; }
+body { margin: 0; }
+header { padding: 20px 28px; border-bottom: 1px solid #ddd; }
+h1 { font-size: 24px; margin: 0 0 6px; font-weight: 650; }
+h2 { font-size: 20px; margin: 0 0 16px; font-weight: 600; }
+h3 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
+.muted { color: #61656b; font-size: 13px; }
+main { max-width: 1800px; margin: auto; padding: 24px 28px; }
+section { min-width: 0; }
+.total { border-bottom: 1px solid #ddd; padding-bottom: 28px; margin-bottom: 28px; }
+.overall { width: calc((100% - 40px) / 3); margin: auto; }
+.plot { aspect-ratio: 5 / 4; width: 100%; min-width: 0; }
+.controls { display: grid; grid-template-columns: minmax(0, 1fr) 170px; gap: 16px;
+    align-items: end; margin-bottom: 20px; }
+label { font-size: 13px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+select { width: 100%; min-width: 0; max-width: 100%; padding: 8px; border: 1px solid #bbb;
+    background: white; border-radius: 4px; font: inherit; color: inherit; }
+.plots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
+.error { color: #a62c45; padding: 15px 0; }
+@media(max-width: 1000px) {
+    .plots { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+    .overall, .plots section { width: min(100%, 720px); margin: auto; }
+}
+@media(max-width: 600px) {
+    header, main { padding: 16px; }
+    .controls { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+<script>__PLOTLY_SCRIPT__</script>
+</head>
+<body>
+<header><h1>eqopt / Optimization history</h1><div class="muted" id="run-summary"></div></header>
+<main>
+<section class="total">
+    <h2>Total loss</h2>
+    <div class="overall"><div id="overall" class="plot"></div></div>
+</section>
+<section>
+    <h2>Loss inspection</h2>
+    <div class="controls">
+        <label>Phase equilibrium<select id="equilibrium"></select></label>
+        <label>Recorded epoch<select id="epoch"></select></label>
+    </div>
+    <div class="plots">
+        <section><h3>Equilibrium loss</h3><div id="loss" class="plot"></div></section>
+        <section><h3>Phase grand potentials</h3><div id="phi" class="plot"></div></section>
+        <section><h3>Chemical potentials</h3><div id="mu" class="plot"></div></section>
+    </div>
+</section>
+<div id="error" class="error" role="alert"></div>
+</main>
+<script id="history-data" type="application/json">__HISTORY_DATA__</script>
+<script>
+'use strict';
+const runHistory = JSON.parse(document.getElementById('history-data').textContent);
+const records = runHistory.records, options = runHistory.options;
+const $ = id => document.getElementById(id);
+const metadata = new Map(runHistory.equilibria.map(eq => [eq.index, eq]));
+const palette = ['#187b60', '#ba3656', '#bd8514', '#327da1', '#8752a1', '#697d25'];
+const fmt = value => value == null || !Number.isFinite(value) ? '—' : value.toExponential(3);
+const eqRecord = (record, index) => record.equilibria.find(eq => eq.index === index);
+const ranking = [...records.at(-1).equilibria].sort(
+    (a, b) => (b.data_error ?? Infinity) - (a.data_error ?? Infinity) || a.index - b.index);
+let selectedIndex = ranking[0]?.index;
+let selectedRecord = records.length - 1;
+const plotConfig = {responsive: true, displaylogo: false};
+
+
+function addOption(select, value, text) {
+    const node = document.createElement('option'); node.value = value; node.textContent = text;
+    select.append(node);
+}
+
+ranking.forEach(point => addOption($('equilibrium'), point.index,
+    `#${point.index + 1} · ${metadata.get(point.index).description} · ${fmt(point.data_error)} J/mol`));
+$('equilibrium').value = selectedIndex;
+records.forEach((record, i) => addOption($('epoch'), i, record.epoch));
+$('epoch').value = selectedRecord;
+$('run-summary').textContent = `${runHistory.equilibria.length} equilibria · ${records.length} records · epochs ${records[0].epoch}–${records.at(-1).epoch}`;
+
+
+function trace(name, values, color) {
+    return {name, x: records.map(r => r.epoch), y: values, customdata: records.map((_, i) => i),
+        type: 'scatter', mode: 'lines+markers', marker: {size: 4},
+        line: {color, width: 2}, connectgaps: false};
+}
+
+
+function layout(id, yTitle, logarithmic = false) {
+    const axis = {showline: true, mirror: true, linecolor: '#555', linewidth: 1,
+        ticks: 'outside', gridcolor: '#eee', automargin: true, zeroline: false};
+    return {
+        autosize: true, margin: {l: 62, r: 18, t: 16, b: 72},
+        font: {family: 'system-ui, sans-serif', size: 12, color: '#34383b'},
+        paper_bgcolor: '#fff', plot_bgcolor: '#fff',
+        xaxis: {...axis, title: {text: 'Epoch'}},
+        yaxis: {...axis, title: {text: yTitle}, type: logarithmic ? 'log' : 'linear',
+            exponentformat: 'e'},
+        showlegend: false, hovermode: 'x unified',
+        shapes: [{type: 'line', x0: records[selectedRecord].epoch,
+            x1: records[selectedRecord].epoch, y0: 0, y1: 1, yref: 'paper',
+            line: {color: '#999', dash: 'dot', width: 1}}],
+        uirevision: id === 'overall' ? id : `${id}-${selectedIndex}`,
+    };
+}
+
+
+function phaseOrder(index) {
+    const meta = metadata.get(index), stable = meta.stable_phase_ids;
+    const phases = [...new Set(records.flatMap(r => Object.keys(eqRecord(r, index)?.phi ?? {})))];
+    return [...new Set([...meta.phases, ...stable]),
+        ...phases.filter(phase => !stable.includes(phase)).sort()];
+}
+
+
+function phaseRange(index) {
+    const stable = new Set(metadata.get(index).stable_phase_ids);
+    let low = 0, high = 0;
+    records.forEach(record => {
+        Object.entries(eqRecord(record, index)?.phi ?? {}).forEach(([phase, value]) => {
+            if (value == null || !Number.isFinite(value)) return;
+            if (stable.has(phase) || value < 0) low = Math.min(low, value);
+            if (stable.has(phase)) high = Math.max(high, value);
+        });
+    });
+    const padding = Math.max(1, (high - low) * 0.12);
+    return [low - padding, high + padding];
+}
+
+
+function grandPotentialPlot() {
+    const phases = phaseOrder(selectedIndex), range = phaseRange(selectedIndex);
+    const stable = new Set(metadata.get(selectedIndex).stable_phase_ids);
+    const curves = phases.map((phase, i) => {
+        const curve = trace(`${phase}${stable.has(phase) ? ' (stable)' : ''}`,
+            records.map(r => eqRecord(r, selectedIndex)?.phi[phase] ?? null),
+            palette[i % palette.length]);
+        curve.line.dash = stable.has(phase) ? 'solid' : 'dash';
+        return curve;
+    });
+    const phaseLayout = layout('phi', 'Grand potential (J/mol)');
+    phaseLayout.yaxis = {...phaseLayout.yaxis, range, autorange: false,
+        zeroline: true, zerolinecolor: '#888'};
+    return Plotly.react('phi', curves, phaseLayout, plotConfig);
+}
+
+
+async function render() {
+    const errorTitle = options.loss_type === 'squared' ? 'RMSE (J/mol)' : 'Huber loss (J/mol)';
+    const keys = [['data_error', 'Total'], ['stable_error', 'Stable'], ['unstable_error', 'Unstable']];
+    const overall = keys.map(([key, name], i) =>
+        trace(name, records.map(r => r[key]), palette[i]));
+    const selectedLoss = keys.map(([key, name], i) =>
+        trace(name, records.map(r => eqRecord(r, selectedIndex)?.[key] ?? null), palette[i]));
+    const elements = [...new Set(records.flatMap(r =>
+        Object.keys(eqRecord(r, selectedIndex)?.mu ?? {})))].sort();
+    const mu = elements.map((element, i) => trace(element,
+        records.map(r => eqRecord(r, selectedIndex)?.mu[element] ?? null), palette[i % palette.length]));
+    await Promise.all([
+        Plotly.react('overall', overall, layout('overall', errorTitle, true), plotConfig),
+        Plotly.react('loss', selectedLoss, layout('loss', errorTitle, true), plotConfig),
+        grandPotentialPlot(),
+        Plotly.react('mu', mu, layout('mu', 'Chemical potential (J/mol)'), plotConfig),
+    ]);
+}
+
+
+function schedule() {
+    window.inspectionReady = render().catch(error => { $('error').textContent = error.message; throw error; });
+}
+
+
+function selectRecord(event) {
+    const index = event.points?.[0]?.customdata;
+    if (!Number.isInteger(index) || index < 0 || index >= records.length) return;
+    selectedRecord = index;
+    $('epoch').value = index;
+    schedule();
+}
+
+$('equilibrium').addEventListener('change', () => {
+    selectedIndex = Number($('equilibrium').value);
+    selectedRecord = records.length - 1;
+    $('epoch').value = selectedRecord;
+    schedule();
+});
+$('epoch').addEventListener('change', () => {
+    selectedRecord = Number($('epoch').value);
+    schedule();
+});
+schedule();
+window.inspectionReady = window.inspectionReady.then(() => {
+    ['overall', 'loss', 'phi', 'mu'].forEach(id => $(id).on('plotly_click', selectRecord));
+});
+</script>
+</body>
+</html>

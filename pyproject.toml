@@ -23,13 +23,18 @@ dependencies = [
     "ase",
     "pandas",
     "PyYAML",
+    "plotly",
 ]
 
 [project.scripts]
 eqopt-calphad = "eqopt.cli.calphad:main"
+eqopt-inspect = "eqopt.cli.inspect:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"eqopt.cli" = ["inspection.html"]
