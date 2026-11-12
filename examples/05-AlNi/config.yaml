@@ -3,7 +3,6 @@ general:
   output_dir: results                   # Directory for outputs.
   seed: 13                              # Random seed; null leaves unset; --seed overrides.
   record_every: 10                      # Epoch interval for full loss recording and checkpointing.
-  print_final_results: true             # Print chemical potentials and phase grand potentials.
   initial_parameter_scale: 1.5          # Symbol initialization std.; 0 gives exact zeros.
 
 optimization:
@@ -20,15 +19,12 @@ optimization:
   stable_weight: 1.0                    # Weight of the stable-phase loss.
   unstable_weight: 1.0                  # Weight of the unstable-phase loss.
   regularization_weight: 1.0e-5         # Weight of squared-parameter regularization.
-  regularize_difference: false          # Regularize parameter changes instead of values.
-  loss_threshold: 1.0                   # Early-stopping total loss; null disables it.
-  use_huber_for_stable_phases: true     # Use Huber loss for stable phases.
+  loss_threshold: 1.0                   # Stop at reported data error in J/mol; null disables it.
+  loss_type: huber                      # Penalty for all residuals: huber or squared.
   relu_margin: 0.0                      # Required unstable-phase grand-potential margin in J/mol.
-  unstable_huber_beta: 1.0              # Unstable-phase Huber transition in J/mol; null is linear.
-  scale_energy_by_rt: false             # Divide grand-potential residuals by R*T.
+  huber_beta: 1.0                       # Huber transition in J/mol for all residuals.
 
   # auxiliary chemical potential
-  mu_strategy: auto                     # Automatically select analytic or latent mu.
   mu_init_max_iter: 1000                # Maximum L-BFGS iterations for initial latent mu.
   mu_init_sampling_density: 500         # Initialization Dirichlet samples per active internal DOF.
   latent_mu_lr: 100                     # Latent chemical-potential lr; null uses the model lr.

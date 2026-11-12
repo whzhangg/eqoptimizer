@@ -8,44 +8,12 @@ from typing import Any
 
 from .models.system_abc import ThermodynamicSystem
 from .dtype import DEFAULT_DEVICE, DEFAULT_TYPE
-from .utilities import R
 from .phase import PhaseID, PhaseEquilibrium
-
-
-def _format_scalar_for_print(value: torch.Tensor | float) -> str:
-    if isinstance(value, torch.Tensor):
-        value = float(value.detach().cpu().reshape(()))
-    return f"{value:11.3e}"
-
-
-def _composition_tensor(
-    composition: Mapping[str, float | torch.Tensor],
-    elements: Sequence[str],
-) -> torch.Tensor:
-    values = torch.as_tensor(
-        [composition.get(element, 0.0) for element in elements],
-        device=DEFAULT_DEVICE,
-        dtype=DEFAULT_TYPE,
-    )
-    return values / values.sum().clamp_min(1.0e-12)
-
-
-def _matrix_rank(matrix: torch.Tensor) -> int:
-    return int(torch.linalg.matrix_rank(matrix.detach()).item())
-
-
-def _condition_number(matrix: torch.Tensor) -> float:
-    singular_values = torch.linalg.svdvals(matrix.detach())
-    if singular_values.numel() == 0:
-        return float("inf")
-    min_singular = float(singular_values[-1].cpu())
-    if min_singular <= 0.0:
-        return float("inf")
-    return float((singular_values[0] / singular_values[-1]).cpu())
 
 
 @dataclasses.dataclass
 class EquilibriumLossRecord:
+    """Chemical potentials, signed phase potentials, and unweighted summed penalties."""
     equilibrium: PhaseEquilibrium
     mu_strategy: str
     mu: Mapping[str, torch.Tensor]
@@ -56,12 +24,17 @@ class EquilibriumLossRecord:
 
 
 class PhaseEquilibriumOptState(torch.nn.Module):
+    """Mu-solving state and runtime caches for one phase equilibrium.
+
+    x_matrix contains normalized compositions of the known-composition phases.
+    For the latent strategy, mu stores only the free chemical-potential components
+    selected by gauge_component_indices; the augmented system determines the rest.
+    """
+
     analytic_condition_threshold: float = 1.0e10
-    def __init__(self,
-        equilibrium: PhaseEquilibrium,
-        *,
-        mu_strategy: str = "auto",
-    ):
+
+
+    def __init__(self, equilibrium: PhaseEquilibrium):
         super().__init__()
         if len(equilibrium.phases) != len(equilibrium.phase_compositions):
             raise ValueError(
@@ -77,7 +50,7 @@ class PhaseEquilibriumOptState(torch.nn.Module):
 
         # we separate phases with known composition, which can be used
         # to partly define the chemical potential
-        self.known_phase_indices = tuple(
+        self.known_composition_phase_indices = tuple(
             index
             for index, composition in enumerate(self.equilibrium.phase_compositions)
             if composition is not None
@@ -85,7 +58,7 @@ class PhaseEquilibriumOptState(torch.nn.Module):
 
         known_compositions = [
             self.equilibrium.phase_compositions[index]
-            for index in self.known_phase_indices
+            for index in self.known_composition_phase_indices
         ]
         if known_compositions:
             self.x_matrix = torch.stack(
@@ -103,7 +76,7 @@ class PhaseEquilibriumOptState(torch.nn.Module):
                 dtype=DEFAULT_TYPE,
             )
         self.x_rank = _matrix_rank(self.x_matrix)
-        self.strategy = self._select_mu_strategy(mu_strategy)
+        self.strategy = self._select_mu_strategy()
         if self.strategy == "latent":
             self._prepare_augmented_mu_system()
             self.mu = torch.nn.Parameter(
@@ -131,7 +104,7 @@ class PhaseEquilibriumOptState(torch.nn.Module):
         if self.gibbs_runtime_data is None:
             self.gibbs_runtime_data = tuple(
                 system.create_runtime_data_for_phase(self.equilibrium.phases[index])
-                for index in self.known_phase_indices
+                for index in self.known_composition_phase_indices
             )
         return self.gibbs_runtime_data
 
@@ -154,14 +127,8 @@ class PhaseEquilibriumOptState(torch.nn.Module):
         self.grand_potential_runtime_data = None
 
 
-    def _select_mu_strategy(self, mu_strategy: str) -> str:
-        if mu_strategy not in ("auto", "analytic", "latent"):
-            raise ValueError(
-                "mu_strategy must be one of 'auto', 'analytic', or 'latent'."
-            )
-        if mu_strategy != "auto":
-            return mu_strategy
-
+    def _select_mu_strategy(self) -> str:
+        """Choose the solve automatically from the known-composition constraints."""
         if self.x_rank < len(self.elements):
             return "latent"
         condition = _condition_number(self.x_matrix)
@@ -224,7 +191,7 @@ class PhaseEquilibriumOptState(torch.nn.Module):
     def _stable_gibbs_vector(self, system: ThermodynamicSystem) -> torch.Tensor:
         values = []
         runtime_data = self.get_gibbs_runtime_data(system)
-        for index, cache in zip(self.known_phase_indices, runtime_data, strict=True):
+        for index, cache in zip(self.known_composition_phase_indices, runtime_data, strict=True):
             phase = self.equilibrium.phases[index]
             composition = self.equilibrium.phase_compositions[index]
             values.append(
@@ -240,13 +207,6 @@ class PhaseEquilibriumOptState(torch.nn.Module):
         return torch.stack(values)
 
 
-    def solve_mu_augmented(self, system: ThermodynamicSystem) -> torch.Tensor:
-        if self.mu is None:
-            raise RuntimeError("Latent chemical-potential RHS parameter is missing.")
-        g_vector = self._stable_gibbs_vector(system)
-        return self.solve_mu_augmented_from_gibbs(g_vector)
-
-
     def solve_mu_augmented_from_gibbs(
         self,
         g_vector: torch.Tensor,
@@ -258,103 +218,12 @@ class PhaseEquilibriumOptState(torch.nn.Module):
         return torch.linalg.solve(self.augmented_x_matrix, rhs)
 
 
-    @torch.enable_grad()
-    def initial_mu_by_minimization(self,
-        system: ThermodynamicSystem,
-        *,
-        max_iter: int = 1000,
-        sampling_density: int = 500,
-        stable_weight: float = 1.0,
-        unstable_weight: float = 1.0,
-        relu_margin: float = 0.0,
-        unstable_huber_beta: float | None = 1.0,
-        use_huber_for_stable_phases: bool = False,
-        scale_energy_by_rt: bool = True,
-        console = None,
-    ):
-        """Initialize latent mu with L-BFGS on detached, fixed sampled surfaces."""
-        if self.mu is None or self.mu.numel() == 0:
-            return
-
-        with torch.no_grad():
-            g_vector = self._stable_gibbs_vector(system).detach()
-            mu_guess = torch.linalg.pinv(self.x_matrix) @ g_vector
-            self.mu.copy_(self.gauge_x_matrix @ mu_guess)
-            surfaces = {
-                phase: system.sample_surface(
-                    phase, self.equilibrium.temperature, self.elements,
-                    sampling_density=sampling_density,
-                ).detached()
-                for phase in system.get_competing_phases(self.elements)
-            }
-
-        if console is not None:
-            console.rule("INITIAL CHEMICAL POTENTIAL")
-            console.print(str(self.equilibrium))
-
-        tolerance_grad = 1.0e-5
-        optimizer = torch.optim.LBFGS(
-            [self.mu], lr=1.0, max_iter=max_iter, history_size=10,
-            tolerance_grad=tolerance_grad, tolerance_change=1.0e-9,
-            line_search_fn="strong_wolfe",
-        )
-        evaluations = 0
-
-        def closure():
-            nonlocal evaluations
-            optimizer.zero_grad(set_to_none=True)
-            mu_dict = self.mu_dict_from_gibbs(g_vector)
-            phi_by_id = {
-                phase: surface.evaluate_grand_potential(mu_dict)
-                for phase, surface in surfaces.items()
-            }
-            record = _loss_parts_from_phi(
-                self, mu_dict, phi_by_id, relu_margin=relu_margin,
-                unstable_huber_beta=unstable_huber_beta,
-                use_huber_for_stable_phases=use_huber_for_stable_phases,
-                scale_energy_by_rt=scale_energy_by_rt,
-            )
-            loss = stable_weight * record.stable_loss + unstable_weight * record.unstable_loss
-            loss.backward()
-            evaluations += 1
-            return loss
-
-        optimizer.step(closure)
-        final_loss = float(closure().detach())
-        gradient_norm = float(self.mu.grad.detach().abs().max())
-        if console is not None:
-            iterations = optimizer.state[self.mu].get("n_iter", 0)
-            console.print(
-                f"{self.strategy} mu: L-BFGS iterations={iterations}, evaluations={evaluations}, "
-                f"sampled loss={final_loss:.3e}, max gradient={gradient_norm:.3e}, "
-                f"gradient converged={gradient_norm <= tolerance_grad}"
-            )
-            current_mu = self.solve_mu_augmented_from_gibbs(g_vector)
-            mu_text = ", ".join(
-                f"mu_{element}={_format_scalar_for_print(current_mu[index])}"
-                for index, element in enumerate(self.elements)
-            )
-            console.print(f"     chemical potential: {mu_text}")
-
-
     def current_mu_dict(
         self,
         system: ThermodynamicSystem,
     ) -> Mapping[str, torch.Tensor]:
-        if self.strategy == "analytic":
-            # solve mu analytically
-            g_vector = self._stable_gibbs_vector(system)
-            mu = self.solve_mu_from_gibbs(g_vector)
-        else:
-            # latent mu
-            if self.mu is None:
-                raise RuntimeError("Latent chemical potential parameter is missing.")
-            mu = self.solve_mu_augmented(system)
-
-        return {
-            element: mu[index]
-            for index, element in enumerate(self.elements)
-        }
+        g_vector = self._stable_gibbs_vector(system)
+        return self.mu_dict_from_gibbs(g_vector)
 
 
     def solve_mu_from_gibbs(self, g_vector: torch.Tensor) -> torch.Tensor:
@@ -380,41 +249,17 @@ class PhaseEquilibriumOptState(torch.nn.Module):
     def forward(self) -> torch.Tensor:
         raise RuntimeError(
             "PhaseEquilibriumOptState requires a ThermodynamicSystem. "
-            "Use phase_equilibrium_loss_parts(state, system, ...) instead."
+            "Use compute_eqloss_record(state, system, ...) instead."
         )
 
 
-def print_phi_at_equilibria(
-    loss: EquilibriumLossRecord,
-    *,
-    console=None
-) -> None:
-    if console is None:
-        from rich.console import Console
-        console = Console()
-        
-    console.print(f"{loss.mu_strategy} mu: {str(loss.equilibrium)}")
-    mu_text = ", ".join(
-        f"mu_{element}={_format_scalar_for_print(value)}"
-        for element, value in loss.mu.items()
-    )
-    console.print(f"     chemical potential: {mu_text}")
-    for phase_id, phi in loss.phi.items():
-        marker = " <- stable" if phase_id in loss.stable_phase_ids else ""
-        console.print(
-            f"     phi({str(phase_id):>10s}) = "
-            f"{_format_scalar_for_print(phi)}{marker}"
-        )
-
-
-def phase_equilibrium_loss_parts(
+def compute_eqloss_record(
     state: PhaseEquilibriumOptState,
     system: ThermodynamicSystem,
     *,
     relu_margin: float = 0.0,
-    unstable_huber_beta: float | None = 1.0,
-    use_huber_for_stable_phases: bool = False,
-    scale_energy_by_rt: bool = True,
+    loss_type: str = "huber",
+    huber_beta: float = 1.0,
 ) -> EquilibriumLossRecord:
     mu_dict = state.current_mu_dict(system)
 
@@ -431,9 +276,7 @@ def phase_equilibrium_loss_parts(
     }
     return _loss_parts_from_phi(
         state, mu_dict, phi_by_id, relu_margin=relu_margin,
-        unstable_huber_beta=unstable_huber_beta,
-        use_huber_for_stable_phases=use_huber_for_stable_phases,
-        scale_energy_by_rt=scale_energy_by_rt,
+        loss_type=loss_type, huber_beta=huber_beta,
     )
 
 
@@ -443,55 +286,23 @@ def _loss_parts_from_phi(
     phi_by_id: Mapping[PhaseID, torch.Tensor],
     *,
     relu_margin: float = 0.0,
-    unstable_huber_beta: float | None = 1.0,
-    use_huber_for_stable_phases: bool = False,
-    scale_energy_by_rt: bool = True,
+    loss_type: str = "huber",
+    huber_beta: float = 1.0,
 ) -> EquilibriumLossRecord:
     """Apply the same phase-equilibrium penalties to model or sampled-surface values."""
-    if scale_energy_by_rt:
-        rt = R * torch.as_tensor(state.equilibrium.temperature,
-                                 device=DEFAULT_DEVICE, dtype=DEFAULT_TYPE)
-        energy_scale = float(rt.detach().cpu())
-    else:
-        rt = 1.0
-        energy_scale = 1.0
-
-    phi_observed = [
-        phi_by_id[phase]
-        for phase in state.equilibrium.phases
-    ]
-    phi_all = [
-        phi_by_id[phase] for phase in phi_by_id if phase not in state.stable_phase_ids
-    ]
-
     stable_total = torch.zeros((), device=DEFAULT_DEVICE, dtype=DEFAULT_TYPE)
-    if phi_observed:
-        stable_residual = torch.stack(phi_observed) / rt
-        if use_huber_for_stable_phases and unstable_huber_beta is not None:
-            stable_total = F.smooth_l1_loss(
-                stable_residual,
-                torch.zeros_like(stable_residual),
-                beta=unstable_huber_beta / energy_scale,
-                reduction="sum",
-            )
-        else:
-            stable_total = stable_residual.square().sum()
+    unstable_total = torch.zeros_like(stable_total)
 
-    unstable_total = torch.zeros((), device=DEFAULT_DEVICE, dtype=DEFAULT_TYPE)
-    if phi_all:
-        unstable_violation = F.relu(
-            (relu_margin - torch.stack(phi_all)) / rt
-        )
-        if unstable_huber_beta is None:
-            unstable_penalty = unstable_violation.sum()
-        else:
-            unstable_penalty = F.smooth_l1_loss(
-                unstable_violation,
-                torch.zeros_like(unstable_violation),
-                beta=unstable_huber_beta / energy_scale,
-                reduction="sum",
-            )
-        unstable_total = unstable_penalty
+    if state.equilibrium.phases:
+        residuals = torch.stack([phi_by_id[phase] for phase in state.equilibrium.phases])
+        penalties = _residual_penalty(residuals, loss_type, huber_beta)
+        stable_total = penalties.sum()
+
+    competing = [phase for phase in phi_by_id if phase not in state.stable_phase_ids]
+    if competing:
+        violations = F.relu(relu_margin - torch.stack([phi_by_id[phase] for phase in competing]))
+        penalties = _residual_penalty(violations, loss_type, huber_beta)
+        unstable_total = penalties.sum()
 
     return EquilibriumLossRecord(
         equilibrium=state.equilibrium,
@@ -502,3 +313,40 @@ def _loss_parts_from_phi(
         stable_loss=stable_total,
         unstable_loss=unstable_total,
     )
+
+
+def _residual_penalty(residuals, loss_type="huber", huber_beta=1.0):
+    """Apply one penalty to both stable and unstable residuals, without RT scaling."""
+    if loss_type == "squared":
+        return residuals.square()
+    if loss_type == "huber":
+        return F.smooth_l1_loss(
+            residuals, torch.zeros_like(residuals), beta=huber_beta, reduction="none",
+        )
+    raise ValueError("loss_type must be 'huber' or 'squared'.")
+
+
+def _composition_tensor(
+    composition: Mapping[str, float | torch.Tensor],
+    elements: Sequence[str],
+) -> torch.Tensor:
+    values = torch.as_tensor(
+        [composition.get(element, 0.0) for element in elements],
+        device=DEFAULT_DEVICE,
+        dtype=DEFAULT_TYPE,
+    )
+    return values / values.sum().clamp_min(1.0e-12)
+
+
+def _matrix_rank(matrix: torch.Tensor) -> int:
+    return int(torch.linalg.matrix_rank(matrix.detach()).item())
+
+
+def _condition_number(matrix: torch.Tensor) -> float:
+    singular_values = torch.linalg.svdvals(matrix.detach())
+    if singular_values.numel() == 0:
+        return float("inf")
+    min_singular = float(singular_values[-1].cpu())
+    if min_singular <= 0.0:
+        return float("inf")
+    return float((singular_values[0] / singular_values[-1]).cpu())

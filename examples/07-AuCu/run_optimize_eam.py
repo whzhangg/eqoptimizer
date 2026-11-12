@@ -83,7 +83,7 @@ def optimize():
         cosine_decay=True,
         min_lr_factor=0.2,
         regularization_weight=1e-3,
-        use_huber_for_stable_phases=True,
+        loss_type="huber",
     )
     
         # step 4. optimize

@@ -15,17 +15,19 @@ class OptimizationConfig:
     stable_weight: float = 1.0
     unstable_weight: float = 1.0
     regularization_weight: float = 1.0e-5
-    regularize_difference: bool = False
 
-    use_huber_for_stable_phases: bool = True
+    loss_type: str = "huber"
     relu_margin: float = 0.0
-    unstable_huber_beta: float | None = 1.0
-    scale_energy_by_rt: bool = False
+    huber_beta: float = 1.0
     composition_projection_tol: float = 1.0e-3
 
     mu_init_max_iter: int = 1000
     mu_init_sampling_density: int = 500
-    mu_strategy: str = "auto"
+
+
+    def __post_init__(self):
+        if self.loss_type not in ("huber", "squared"):
+            raise ValueError("loss_type must be 'huber' or 'squared'.")
 
 
     @classmethod

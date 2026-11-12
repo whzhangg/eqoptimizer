@@ -9,6 +9,7 @@ import torch
 import yaml
 
 from ..config import OptimizationConfig
+from ..dtype import DEFAULT_DEVICE
 from ..models import CEFConfig, EnsembleSystem, SymbolicCEFParser
 from ..optimize import optimize_thermodynamic_parameters
 from ..phase import PhaseID
@@ -57,8 +58,8 @@ def _optimized_tdb_string(
 ) -> str:
     retained_commands = []
     for command in _tdb_commands(parser.tdb_string):
-        upper_command = command.upper()
-        if upper_command.startswith(("PARAMETER", "PARA ", "PAR ", "FUNCTION", "FUN ")):
+        keyword = command.split(maxsplit=1)[0].upper()
+        if keyword in ("PARAMETER", "PARA", "PAR", "FUNCTION", "FUN"):
             continue
         retained_commands.append(f"{command} !")
     function_commands = [
@@ -69,7 +70,7 @@ def _optimized_tdb_string(
         command
         for phase_id in system.phase_ids
         for command in _tdb_commands(system.get_model_by_phase_id(phase_id).get_tdb_str())
-        if command.upper().startswith(("PARAMETER", "PARA ", "PAR "))
+        if command.split(maxsplit=1)[0].upper() in ("PARAMETER", "PARA", "PAR")
     ]
     commands = (
         *retained_commands,
@@ -115,7 +116,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     config_seed = general_options.pop("seed", None)
     seed = arguments.seed if arguments.seed is not None else config_seed
     record_every = int(general_options.pop("record_every", 10))
-    print_final_results = bool(general_options.pop("print_final_results", True))
     if general_options:
         names = ", ".join(sorted(general_options))
         raise TypeError(f"Unknown general configuration option(s): {names}")
@@ -149,14 +149,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = _optimization_config(optimization_options)
 
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    # write an initial TDB
+    initial_tdb = output_dir / "initial.tdb"
+    initial_tdb.write_text(_optimized_tdb_string(parser, system))
+    print(f"Wrote initial TDB to {initial_tdb}")
+    
     optimized_system, _, _ = optimize_thermodynamic_parameters(
         system,
         config,
         equilibria=equilibria,
         checkpoint_dir=output_dir / "checkpoint",
         record_every=record_every,
-        print_final_results=print_final_results,
     )
+    
+    # load the best model and write it
+    best_system = torch.load(
+        output_dir / "checkpoint" / "model_best.pt",
+        map_location=DEFAULT_DEVICE, weights_only=False,
+    )
+    # Update the existing objects so parser-owned FUNCTIONs also use the best parameters.
+    optimized_system.load_state_dict(best_system.state_dict())
     output_tdb = output_dir / "optimized.tdb"
     output_tdb.write_text(_optimized_tdb_string(parser, optimized_system))
     print(f"Wrote optimized TDB to {output_tdb}")
