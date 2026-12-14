@@ -11,8 +11,11 @@ optimization:
 
   # learning rate
   lr: 0.1                               # Learning rate for thermodynamic-model parameters.
-  cosine_decay: true                    # Apply cosine learning-rate decay.
-  min_lr_factor: 0.2                    # Final lr divided by the initial lr.
+  scheduler: cosine                    # cosine, reduceonplateau, or constant.
+  min_lr_factor: 0.2                    # Minimum lr divided by its initial value.
+  plateau_factor: 0.5                   # LR multiplier when data error stops improving.
+  plateau_patience: 10                  # Allowed epochs without significant improvement.
+  plateau_cooldown: 0                   # Epochs to wait after a plateau reduction.
   optimizer_cls: Adam                   # Optimizer class name under torch.optim.
 
   # loss

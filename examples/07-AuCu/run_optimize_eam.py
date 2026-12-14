@@ -80,7 +80,7 @@ def optimize():
     config = OptimizationConfig(
         epochs=1000,
         lr=5.0e-3, 
-        cosine_decay=True,
+        scheduler="cosine",
         min_lr_factor=0.2,
         regularization_weight=1e-3,
         loss_type="huber",

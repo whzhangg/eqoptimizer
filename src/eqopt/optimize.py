@@ -492,17 +492,24 @@ def _build_mu_optimizer(
 def _build_scheduler(
     optimizer: torch.optim.Optimizer,
     config: OptimizationConfig,
-    total_steps: int,
+    total_epochs: int,
 ):
-    if not config.cosine_decay:
+    if config.scheduler == "constant":
         return None
 
     min_lr_factor = float(config.min_lr_factor)
-    if min_lr_factor < 0.0 or min_lr_factor > 1.0:
-        raise ValueError("min_lr_factor must be between 0 and 1.")
 
-    def cosine_lr_factor(step: int) -> float:
-        progress = min(max(step, 0), total_steps) / total_steps
+    if config.scheduler == "reduceonplateau":
+        return torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode="min", factor=config.plateau_factor,
+            patience=config.plateau_patience, cooldown=config.plateau_cooldown,
+            threshold=1e-4, threshold_mode="rel",
+            min_lr=[group.get("initial_lr", group["lr"]) * min_lr_factor
+                    for group in optimizer.param_groups],
+        )
+
+    def cosine_lr_factor(epoch: int) -> float:
+        progress = min(max(epoch, 0), total_epochs) / total_epochs
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
         return min_lr_factor + (1.0 - min_lr_factor) * cosine
 
@@ -651,8 +658,7 @@ def optimize_thermodynamic_parameters(
         n_equilibria if config.batch_size is None else int(config.batch_size)
     )
     effective_batch_size = max(1, min(effective_batch_size, n_equilibria))
-    batches_per_epoch = math.ceil(n_equilibria / effective_batch_size)
-    total_steps = max(1, int(config.epochs) * batches_per_epoch)
+    total_epochs = max(1, int(config.epochs))
     if record_every is None or record_every <= 0:
         raise ValueError("record_every must be a positive integer.")
 
@@ -666,10 +672,18 @@ def optimize_thermodynamic_parameters(
         f"{config.lr if config.latent_mu_lr is None else config.latent_mu_lr}"
     )
     console.print("optimization mode = joint update")
-    if config.cosine_decay:
+    if config.scheduler == "cosine":
         console.print(
             f"lr schedule = cosine decay to {config.min_lr_factor:g} * lr"
         )
+    elif config.scheduler == "reduceonplateau":
+        console.print(
+            f"lr schedule = reduce on plateau, factor={config.plateau_factor:g}, "
+            f"patience={config.plateau_patience}, cooldown={config.plateau_cooldown} epochs, "
+            f"minimum={config.min_lr_factor:g} * initial lr"
+        )
+    else:
+        console.print("lr schedule = constant")
     console.print(f"batch size = {effective_batch_size}")
     console.print(f"loss type = {config.loss_type}; huber beta = {config.huber_beta} J/mol")
     console.print(f"stable weight = {config.stable_weight}")
@@ -718,12 +732,12 @@ def optimize_thermodynamic_parameters(
     model_scheduler = (
         None
         if model_optimizer is None
-        else _build_scheduler(model_optimizer, config, total_steps)
+        else _build_scheduler(model_optimizer, config, total_epochs)
     )
     mu_scheduler = (
         None
         if mu_optimizer is None
-        else _build_scheduler(mu_optimizer, config, total_steps)
+        else _build_scheduler(mu_optimizer, config, total_epochs)
     )
     if model_scheduler is not None and state.model_scheduler_state is not None:
         model_scheduler.load_state_dict(state.model_scheduler_state)
@@ -783,6 +797,7 @@ def optimize_thermodynamic_parameters(
     last_record_time = time.monotonic()
     for epoch in range(state.epoch + 1, config.epochs + 1):
         state.epoch = epoch
+        epoch_data_loss = 0.0
 
         # prepare batches
         if effective_batch_size == n_equilibria:
@@ -810,15 +825,27 @@ def optimize_thermodynamic_parameters(
                 unstable_weight=config.unstable_weight,
                 regularization=_regularization_loss(system, config.regularization_weight),
             )
+            if config.scheduler == "reduceonplateau":
+                data_loss = (config.stable_weight * loss_parts["stable"]
+                             + config.unstable_weight * loss_parts["unstable"])
+                epoch_data_loss += float(data_loss.detach().cpu()) * len(batch_indices)
             loss_parts["total"].backward()
             if model_optimizer is not None:
                 model_optimizer.step()
-                if model_scheduler is not None:
-                    model_scheduler.step()
             if mu_optimizer is not None:
                 mu_optimizer.step()
-                if mu_scheduler is not None:
-                    mu_scheduler.step()
+
+        if config.scheduler == "cosine":
+            for scheduler in (model_scheduler, mu_scheduler):
+                if scheduler is not None:
+                    scheduler.step()
+        if config.scheduler == "reduceonplateau":
+            metric = epoch_data_loss / n_equilibria
+            if config.loss_type == "squared":
+                metric = math.sqrt(metric)
+            for scheduler in (model_scheduler, mu_scheduler):
+                if scheduler is not None:
+                    scheduler.step(metric)
 
         should_record = (
             epoch == 1

@@ -3,7 +3,7 @@ general:
   output_dir: results                   # Directory for outputs.
   seed: 42                              # Random seed; null leaves unset; --seed overrides.
   record_every: 10                      # Epoch interval for full loss recording and checkpointing.
-  initial_parameter_scale: 0.1          # Symbol initialization std.; 0 gives exact zeros.
+  initial_parameter_scale: 1.0          # Symbol initialization std.; 0 gives exact zeros.
 
 optimization:
   epochs: 1000                          # Number of passes through the equilibrium dataset.
@@ -11,8 +11,11 @@ optimization:
 
   # learning rate
   lr: 0.1                               # Learning rate for thermodynamic-model parameters.
-  cosine_decay: true                    # Apply cosine learning-rate decay.
-  min_lr_factor: 0.2                    # Final lr divided by the initial lr.
+  min_lr_factor: 0.1                    # Final lr divided by the initial lr.
+  scheduler: reduceonplateau            # Apply cosine learning-rate decay.
+  plateau_factor: 0.5                   # LR multiplier when data error stops improving.
+  plateau_patience: 50                  # Allowed epochs without significant improvement.
+  plateau_cooldown: 0                   # Epochs to wait after a plateau reduction.
   optimizer_cls: Adam                   # Optimizer class name under torch.optim.
 
   # loss

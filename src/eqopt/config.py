@@ -9,8 +9,11 @@ class OptimizationConfig:
     latent_mu_lr: float | None = 100.0
     optimizer_cls: type[torch.optim.Optimizer] = torch.optim.Adam
     loss_threshold: float | None = 1.0
-    cosine_decay: bool = True
+    scheduler: str = "cosine"
     min_lr_factor: float = 0.2
+    plateau_factor: float = 0.5
+    plateau_patience: int = 10
+    plateau_cooldown: int = 0
 
     stable_weight: float = 1.0
     unstable_weight: float = 1.0
@@ -26,6 +29,8 @@ class OptimizationConfig:
 
 
     def __post_init__(self):
+        if self.scheduler not in ("cosine", "reduceonplateau", "constant"):
+            raise ValueError("scheduler must be 'cosine', 'reduceonplateau', or 'constant'.")
         if self.loss_type not in ("huber", "squared"):
             raise ValueError("loss_type must be 'huber' or 'squared'.")
 

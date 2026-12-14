@@ -6,6 +6,7 @@ examples/**/*.pkl
 examples/**/*.png
 examples/**/checkpoint_optimized/
 
+examples/03-RuSi_UMLIP/seed*
 examples/07-AuCu/results/checkpoint*
 examples/07-AuCu/results/*.py
 examples/07-AuCu/results/*.pt

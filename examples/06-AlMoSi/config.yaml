@@ -11,7 +11,7 @@ optimization:
 
   # learning rate
   lr: 0.2                               # Learning rate for thermodynamic-model parameters.
-  cosine_decay: true                    # Apply cosine learning-rate decay.
+  scheduler: cosine                    # Apply cosine learning-rate decay.
   min_lr_factor: 0.2                    # Final lr divided by the initial lr.
   optimizer_cls: Adam                   # Optimizer class name under torch.optim.
 
